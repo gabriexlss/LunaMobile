@@ -1,0 +1,13 @@
+[package]
+name = "luna-adb-touch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+luna-protocol.workspace = true

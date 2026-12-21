@@ -1,0 +1,78 @@
+name: CI Desktop & Rust (Windows MSVC)
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop-windows:
+    name: Desktop Build, Clippy & Test (windows-latest MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Detect pnpm lockfile and store path
+        id: pnpm-lock
+        shell: bash
+        run: |
+          if [ -f "apps/desktop/pnpm-lock.yaml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "store_path=$(pnpm --dir apps/desktop store path --silent)" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache pnpm store
+        if: steps.pnpm-lock.outputs.exists == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-lock.outputs.store_path }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('apps/desktop/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Install desktop frontend dependencies
+        run: pnpm --dir apps/desktop install
+
+      - name: Build desktop frontend
+        run: pnpm --dir apps/desktop run build
+
+      - name: Run Clippy (MSVC)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests (MSVC)
+        run: cargo test --workspace

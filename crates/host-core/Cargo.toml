@@ -1,0 +1,19 @@
+[package]
+name = "luna-host-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+luna-protocol.workspace = true
+luna-env-checker.workspace = true
+luna-mumu-controller.workspace = true
+luna-capture-video.workspace = true
+luna-capture-audio.workspace = true
+luna-adb-touch.workspace = true

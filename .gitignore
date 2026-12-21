@@ -1,0 +1,29 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Node / Tauri Frontend
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/gen/
+.pnpm-store/
+
+# Android / Gradle
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+apps/android/.idea/
+*.apk
+*.aab
+*.iml
+*.keystore
+*.jks
+
+# Swarm local worktrees & OS artifacts
+/worktrees/
+.DS_Store
+Thumbs.db
+*.log
+*.env

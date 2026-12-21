@@ -1,0 +1,12 @@
+<resources>
+    <style name="Theme.LunaMobile" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B101A</item>
+        <item name="android:statusBarColor">#0B101A</item>
+        <item name="android:navigationBarColor">#0B101A</item>
+    </style>
+
+    <style name="Theme.LunaMobile.Fullscreen" parent="android:Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>
