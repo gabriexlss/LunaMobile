@@ -92,6 +92,18 @@ export type NavTabId =
   | "apps"
   | "pairing";
 
+export interface NetworkAddresses {
+  lan_ip: string | null;
+  tailscale_ip: string | null;
+  all_ipv4: string[];
+}
+
+export interface ProvisionProgress {
+  current: number;
+  total: number;
+  activeName: string;
+}
+
 export interface ActivityLogEntry {
   id: string;
   timestamp: string;

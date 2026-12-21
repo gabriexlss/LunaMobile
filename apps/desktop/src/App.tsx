@@ -15,6 +15,7 @@ import { SettingsTab } from "./components/SettingsTab";
 import {
   generatePairingPin,
   getDashboardSnapshot,
+  getNetworkAddresses,
   installApkPackage,
   isTauriRuntime,
   listInstalledApps,
@@ -28,11 +29,14 @@ import {
 import type {
   ActivityLogEntry,
   DependencyId,
+  DependencyStatusItem,
   HostDashboardSnapshot,
   InstalledAndroidApp,
   NavTabId,
+  NetworkAddresses,
   PairingChallenge,
   PreflightReport,
+  ProvisionProgress,
   UpdateVmSettingsInput,
 } from "./types";
 
@@ -106,12 +110,15 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTabId>("dashboard");
   const [snapshot, setSnapshot] = useState<HostDashboardSnapshot | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const [networkAddresses, setNetworkAddresses] = useState<NetworkAddresses | null>(null);
   const [apps, setApps] = useState<InstalledAndroidApp[]>([]);
   const [pairing, setPairing] = useState<PairingChallenge | null>(null);
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [checkingEnv, setCheckingEnv] = useState(false);
+  const [detectingNetwork, setDetectingNetwork] = useState(false);
   const [installingIds, setInstallingIds] = useState<DependencyId[]>([]);
+  const [provisionProgress, setProvisionProgress] = useState<ProvisionProgress | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [loadingApps, setLoadingApps] = useState(false);
   const [installingApk, setInstallingApk] = useState(false);
@@ -166,6 +173,24 @@ export default function App() {
     }
   }, [appendLog]);
 
+  const refreshNetwork = useCallback(async () => {
+    setDetectingNetwork(true);
+    try {
+      const addrs = await getNetworkAddresses();
+      setNetworkAddresses(addrs);
+      appendLog(
+        "info",
+        `Rede detectada — LAN: ${addrs.lan_ip ?? "n/d"}, Tailscale: ${addrs.tailscale_ip ?? "n/d"}.`
+      );
+    } catch (err) {
+      const msg = getErrorMessage(err);
+      setErrorBanner(msg);
+      appendLog("error", `Falha ao detectar IPs locais: ${msg}`);
+    } finally {
+      setDetectingNetwork(false);
+    }
+  }, [appendLog]);
+
   const refreshApps = useCallback(async () => {
     setLoadingApps(true);
     try {
@@ -182,15 +207,17 @@ export default function App() {
     let active = true;
     (async () => {
       try {
-        const [snap, report, installedApps] = await Promise.all([
+        const [snap, report, installedApps, detectedNet] = await Promise.all([
           getDashboardSnapshot(),
           runPreflightCheck(),
           listInstalledApps(),
+          getNetworkAddresses(),
         ]);
         if (!active) return;
         setSnapshot(snap);
         setPreflight(report);
         setApps(installedApps);
+        setNetworkAddresses(detectedNet);
         appendLog(
           "info",
           `Host inicializado (${tauriMode ? "Tauri v2 IPC" : "Preview Mock"}). Encoder: ${snap.gpu_encoder}.`
@@ -284,14 +311,37 @@ export default function App() {
     }
   };
 
+  const runBatchProvision = async (targets: DependencyStatusItem[]) => {
+    if (targets.length === 0) return;
+    try {
+      for (let i = 0; i < targets.length; i += 1) {
+        const item = targets[i];
+        setProvisionProgress({
+          current: i + 1,
+          total: targets.length,
+          activeName: item.display_name,
+        });
+        await handleProvision(item.id);
+      }
+    } finally {
+      setProvisionProgress(null);
+    }
+  };
+
   const handleProvisionAllPending = async () => {
     if (!preflight) return;
     const pending = preflight.items.filter(
       (i) => i.can_auto_install && i.status !== "ready"
     );
-    for (const item of pending) {
-      await handleProvision(item.id);
-    }
+    await runBatchProvision(pending);
+  };
+
+  const handleProvisionAllMandatory = async () => {
+    if (!preflight) return;
+    const pending = preflight.items.filter(
+      (i) => i.mandatory && i.can_auto_install && i.status !== "ready"
+    );
+    await runBatchProvision(pending);
   };
 
   const handleSaveSettings = async (settings: UpdateVmSettingsInput) => {
@@ -314,12 +364,15 @@ export default function App() {
     }
   };
 
-  const handleInstallApk = async (fileName: string) => {
+  const handleInstallApk = async (apkPath: string) => {
     setInstallingApk(true);
     setErrorBanner(null);
     try {
-      const installed = await installApkPackage(fileName);
-      setApps((prev) => [installed, ...prev]);
+      const installed = await installApkPackage(apkPath);
+      setApps((prev) => [
+        installed,
+        ...prev.filter((item) => item.package_name !== installed.package_name),
+      ]);
       appendLog("ok", `APK instalado: ${installed.app_name} (${installed.package_name}).`);
       showToast(`APK instalado: ${installed.app_name}`);
     } catch (err) {
@@ -357,9 +410,10 @@ export default function App() {
     }
   };
 
-  const pendingMandatoryCount = preflight
-    ? preflight.items.filter((i) => i.mandatory && i.status !== "ready").length
-    : 0;
+  const pendingMandatoryItems = preflight
+    ? preflight.items.filter((i) => i.mandatory && i.status !== "ready")
+    : [];
+  const pendingMandatoryCount = pendingMandatoryItems.length;
 
   const activeMeta = NAV_ITEMS.find((item) => item.id === activeTab) ?? NAV_ITEMS[0];
 
@@ -453,11 +507,13 @@ export default function App() {
             <DashboardTab
               snapshot={snapshot}
               busyAction={busyAction}
-              pendingMandatoryCount={pendingMandatoryCount}
+              pendingMandatoryItems={pendingMandatoryItems}
+              provisionProgress={provisionProgress}
               logs={logs}
               onStart={handleStart}
               onRestart={handleRestart}
               onStop={handleStop}
+              onProvisionAllMandatory={handleProvisionAllMandatory}
               onNavigate={setActiveTab}
             />
           )}
@@ -494,8 +550,11 @@ export default function App() {
           {activeTab === "pairing" && (
             <PairingTab
               snapshot={snapshot}
+              networkAddresses={networkAddresses}
+              detectingNetwork={detectingNetwork}
               challenge={pairing}
               generating={generatingPin}
+              onDetectNetwork={refreshNetwork}
               onGenerate={handleGeneratePin}
               onCopy={handleCopy}
             />

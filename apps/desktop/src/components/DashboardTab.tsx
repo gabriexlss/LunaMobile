@@ -1,15 +1,23 @@
 import { useState } from "react";
-import type { ActivityLogEntry, HostDashboardSnapshot, NavTabId } from "../types";
-import { EyeIcon, PlayIcon, RefreshIcon, StopIcon } from "./Icons";
+import type {
+  ActivityLogEntry,
+  DependencyStatusItem,
+  HostDashboardSnapshot,
+  NavTabId,
+  ProvisionProgress,
+} from "../types";
+import { DownloadIcon, EyeIcon, PlayIcon, RefreshIcon, StopIcon } from "./Icons";
 
 interface DashboardTabProps {
   snapshot: HostDashboardSnapshot;
   busyAction: string | null;
-  pendingMandatoryCount: number;
+  pendingMandatoryItems: DependencyStatusItem[];
+  provisionProgress: ProvisionProgress | null;
   logs: ActivityLogEntry[];
   onStart: () => void;
   onRestart: () => void;
   onStop: () => void;
+  onProvisionAllMandatory: () => void;
   onNavigate: (tab: NavTabId) => void;
 }
 
@@ -54,14 +62,35 @@ function detectGpuVendorBadge(encoder: string): string {
   return "Direct3D 11";
 }
 
+function shortDependencyLabel(item: DependencyStatusItem): string {
+  switch (item.id) {
+    case "idd_cx_virtual_display":
+      return "Driver Virtual IddCx";
+    case "mu_mu_player12":
+      return "MuMu Player 12";
+    case "scrcpy_server":
+      return "scrcpy-server v5.1";
+    case "gpu_hardware_encoder":
+      return "GPU Direct3D 11";
+    case "cpu_virtualization":
+      return "Virtualização CPU";
+    case "windows_firewall":
+      return "Firewall Windows";
+    case "tailscale_vpn":
+      return "Tailscale VPN";
+  }
+}
+
 export function DashboardTab({
   snapshot,
   busyAction,
-  pendingMandatoryCount,
+  pendingMandatoryItems,
+  provisionProgress,
   logs,
   onStart,
   onRestart,
   onStop,
+  onProvisionAllMandatory,
   onNavigate,
 }: DashboardTabProps) {
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -69,30 +98,73 @@ export function DashboardTab({
   const isRunning = snapshot.vm_state !== "stopped";
   const isBusy = busyAction !== null;
   const vendorBadge = detectGpuVendorBadge(snapshot.gpu_encoder);
+  const isProvisioning = provisionProgress !== null;
+  const canAutoProvisionAny = pendingMandatoryItems.some((item) => item.can_auto_install);
+  const progressPct = provisionProgress
+    ? Math.round((provisionProgress.current / Math.max(provisionProgress.total, 1)) * 100)
+    : 0;
 
   return (
     <div className="stack-lg">
-      {pendingMandatoryCount > 0 && (
-        <div className="alert-banner alert-warn" role="status">
-          <div>
-            <strong>
-              {pendingMandatoryCount}{" "}
-              {pendingMandatoryCount === 1
-                ? "dependência obrigatória pendente"
-                : "dependências obrigatórias pendentes"}
-            </strong>
-            <p className="muted-sm">
-              Conclua o provisionamento antes da primeira sessão para garantir isolamento no Monitor Virtual IddCx e multi-touch nativo.
-            </p>
+      {(pendingMandatoryItems.length > 0 || isProvisioning) && (
+        <section className="setup-banner" role="status" aria-live="polite">
+          <div className="setup-banner-main">
+            <div>
+              <div className="setup-kicker">Primeira Configuração</div>
+              <strong>
+                {isProvisioning
+                  ? `Provisionando ${provisionProgress.current} de ${provisionProgress.total}: ${provisionProgress.activeName}`
+                  : `${pendingMandatoryItems.length} ${
+                      pendingMandatoryItems.length === 1
+                        ? "requisito obrigatório pendente"
+                        : "requisitos obrigatórios pendentes"
+                    }`}
+              </strong>
+              <p className="muted-sm">
+                Configure tudo em 1 clique para habilitar o isolamento no Monitor Virtual IddCx, MuMu Player 12 e multi-touch nativo.
+              </p>
+              {pendingMandatoryItems.length > 0 && (
+                <div className="setup-chips">
+                  {pendingMandatoryItems.map((item) => (
+                    <span key={item.id} className="chip chip-warn">
+                      {shortDependencyLabel(item)}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="summary-actions">
+              {canAutoProvisionAny && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={isProvisioning}
+                  onClick={onProvisionAllMandatory}
+                >
+                  <DownloadIcon className="icon-xs" />
+                  {isProvisioning ? "Provisionando..." : "Provisionar Agora"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-amber btn-sm"
+                onClick={() => onNavigate("environment")}
+              >
+                Ver Detalhes
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-amber btn-sm"
-            onClick={() => onNavigate("environment")}
-          >
-            Abrir Setup &amp; Health
-          </button>
-        </div>
+
+          {isProvisioning && (
+            <div className="progress-track" aria-label={`Progresso ${progressPct}%`}>
+              <div
+                className="progress-fill"
+                style={{ width: `${Math.max(8, progressPct)}%` }}
+              />
+            </div>
+          )}
+        </section>
       )}
 
       <section className="card hero-card">
@@ -240,7 +312,7 @@ export function DashboardTab({
                   Preview Local (Opcional)
                 </h3>
                 <p className="muted-xs">
-                  Visualização sob demanda do Monitor Virtual `IddCx` sem roubar foco nem reduzir FPS.
+                  Visualização sob demanda do Monitor Virtual IddCx sem roubar foco nem reduzir FPS.
                 </p>
               </div>
               <button
@@ -257,7 +329,7 @@ export function DashboardTab({
               </div>
               <p className="preview-caption">
                 {isRunning
-                  ? "Pipeline de captura Windows.Graphics.Capture pronto. A superfície de espelhamento local será anexada na integração nativa D3D11 (Onda 1)."
+                  ? "Pipeline de captura Windows.Graphics.Capture pronto. A superfície de espelhamento local será anexada na integração nativa D3D11."
                   : "A máquina Android está parada. Inicie a instância para habilitar o espelhamento sob demanda."}
               </p>
             </div>

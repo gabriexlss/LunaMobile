@@ -1,13 +1,22 @@
 //! Camada de comandos e estado do aplicativo Desktop (`apps/desktop/src-tauri`).
 //!
-//! Mantém toda a lógica de orquestração e validação em funções Rust puras e testáveis
-//! em qualquer plataforma (Linux e Windows). Quando compilado com `--features tauri-runtime`,
-//! expõe esses mesmos handlers via IPC do Tauri v2 (`WebView2` no Windows 11).
+//! Mantém toda a lógica de orquestração, persistência em disco, detecção de rede e validação
+//! em funções Rust puras e testáveis em qualquer plataforma (Linux e Windows). Quando compilado
+//! com `--features tauri-runtime`, expõe esses mesmos handlers via IPC do Tauri v2 (`WebView2`).
+
+pub mod network;
+pub mod persistence;
 
 use luna_env_checker::{DependencyId, DependencyStatusItem, PreflightProvider, PreflightReport};
-use luna_host_core::{HostDashboardSnapshot, LunaHostOrchestrator, PairingChallenge};
-use luna_mumu_controller::VmHardwareProfile;
+use luna_host_core::{
+    HostDashboardSnapshot, LunaHostOrchestrator, PairedDeviceRecord, PairingChallenge,
+};
+use luna_mumu_controller::{InstalledAndroidApp, VmHardwareProfile};
+use network::{detect_local_network_addresses, NetworkAddresses};
+use persistence::{default_state_file_path, load_state, save_state_atomic, PersistedDesktopState};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const MIN_CPU_CORES: u8 = 1;
 pub const MAX_CPU_CORES: u8 = 32;
@@ -64,31 +73,179 @@ impl UpdateVmSettingsInput {
     }
 }
 
+struct DesktopExtraState {
+    paired_devices: Vec<PairedDeviceRecord>,
+    installed_apps: Vec<InstalledAndroidApp>,
+}
+
 /// Estado compartilhado entre todos os comandos da UI Desktop.
-#[derive(Default)]
 pub struct DesktopAppState {
     orchestrator: LunaHostOrchestrator,
+    extra: Mutex<DesktopExtraState>,
+    state_path: Option<PathBuf>,
+}
+
+impl Default for DesktopAppState {
+    fn default() -> Self {
+        Self {
+            orchestrator: LunaHostOrchestrator::default(),
+            extra: Mutex::new(DesktopExtraState {
+                paired_devices: Vec::new(),
+                installed_apps: Vec::new(),
+            }),
+            state_path: None,
+        }
+    }
 }
 
 impl DesktopAppState {
     pub fn new(orchestrator: LunaHostOrchestrator) -> Self {
-        Self { orchestrator }
+        Self {
+            orchestrator,
+            extra: Mutex::new(DesktopExtraState {
+                paired_devices: Vec::new(),
+                installed_apps: Vec::new(),
+            }),
+            state_path: None,
+        }
     }
 
     pub fn with_preflight(preflight: Box<dyn PreflightProvider>) -> Self {
-        Self {
-            orchestrator: LunaHostOrchestrator::new(preflight),
-        }
+        Self::new(LunaHostOrchestrator::new(preflight))
+    }
+
+    /// Abre (ou inicializa) o estado persistido no caminho padrão do sistema operacional.
+    pub fn open_default() -> Self {
+        let path = default_state_file_path();
+        Self::open_at_path(path).unwrap_or_else(|err| {
+            eprintln!("Aviso: falha ao carregar estado salvo ({err}); usando padrões.");
+            Self::default()
+        })
+    }
+
+    /// Abre (ou cria na primeira gravação) o estado persistido em `path`.
+    pub fn open_at_path(path: PathBuf) -> Result<Self, String> {
+        let persisted = load_state(&path)?;
+        let orchestrator = LunaHostOrchestrator::default();
+        orchestrator.update_vm_profile(
+            persisted.profile,
+            persisted.auto_stop_after_disconnect_mins,
+            persisted.mute_host_audio_on_stream,
+        );
+        Ok(Self {
+            orchestrator,
+            extra: Mutex::new(DesktopExtraState {
+                paired_devices: persisted.paired_devices,
+                installed_apps: persisted.installed_apps,
+            }),
+            state_path: Some(path),
+        })
     }
 
     pub fn orchestrator(&self) -> &LunaHostOrchestrator {
         &self.orchestrator
     }
+
+    pub fn state_path(&self) -> Option<&Path> {
+        self.state_path.as_deref()
+    }
+
+    fn build_snapshot(&self) -> HostDashboardSnapshot {
+        let mut snap = self.orchestrator.snapshot();
+        let extra = self.extra.lock().expect("desktop extra mutex poisoned");
+        if snap.paired_devices.is_empty() && !extra.paired_devices.is_empty() {
+            snap.paired_devices = extra.paired_devices.clone();
+        }
+        snap
+    }
+
+    fn persist_current(&self) -> Result<(), String> {
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        let snap = self.orchestrator.snapshot();
+        let extra = self.extra.lock().expect("desktop extra mutex poisoned");
+        let paired_devices = if snap.paired_devices.is_empty() {
+            extra.paired_devices.clone()
+        } else {
+            snap.paired_devices
+        };
+        let payload = PersistedDesktopState {
+            version: persistence::STATE_SCHEMA_VERSION,
+            profile: snap.profile,
+            auto_stop_after_disconnect_mins: snap.auto_stop_after_disconnect_mins,
+            mute_host_audio_on_stream: snap.mute_host_audio_on_stream,
+            paired_devices,
+            installed_apps: extra.installed_apps.clone(),
+        };
+        drop(extra);
+        save_state_atomic(path, &payload)
+    }
+
+    /// Registra ou atualiza um dispositivo pareado e persiste em disco.
+    pub fn record_paired_device(&self, record: PairedDeviceRecord) -> Result<(), String> {
+        {
+            let mut extra = self.extra.lock().expect("desktop extra mutex poisoned");
+            if let Some(existing) = extra
+                .paired_devices
+                .iter_mut()
+                .find(|d| d.device_id == record.device_id)
+            {
+                *existing = record;
+            } else {
+                extra.paired_devices.push(record);
+            }
+        }
+        self.persist_current()
+    }
 }
 
-/// Retorna o retrato atual do host (estado da VM, GPU/encoder, portas e perfil ativo).
+fn derive_app_from_apk_path(apk_path: &Path) -> Result<InstalledAndroidApp, String> {
+    let file_name = apk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "nome de arquivo APK inválido".to_string())?;
+    let stem = file_name
+        .strip_suffix(".apk")
+        .or_else(|| file_name.strip_suffix(".APK"))
+        .unwrap_or(file_name)
+        .trim();
+    let app_name = if stem.is_empty() {
+        "App Instalado".to_string()
+    } else {
+        stem.replace(['_', '-'], " ")
+    };
+    let mut slug = String::new();
+    let mut prev_dot = true;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dot = false;
+        } else if !prev_dot {
+            slug.push('.');
+            prev_dot = true;
+        }
+    }
+    let slug = slug.trim_matches('.');
+    let package_name = format!(
+        "com.local.{}",
+        if slug.is_empty() { "sideload" } else { slug }
+    );
+    Ok(InstalledAndroidApp {
+        package_name,
+        app_name,
+        version: "1.0.0".into(),
+    })
+}
+
+/// Retorna o retrato atual do host (estado da VM, GPU/encoder, portas, perfil e pareamentos).
 pub fn get_dashboard_snapshot(state: &DesktopAppState) -> Result<HostDashboardSnapshot, String> {
-    Ok(state.orchestrator.snapshot())
+    Ok(state.build_snapshot())
+}
+
+/// Detecta os endereços IPv4 locais (LAN privada e Tailscale `100.64.0.0/10`).
+pub fn get_network_addresses() -> Result<NetworkAddresses, String> {
+    Ok(detect_local_network_addresses())
 }
 
 /// Executa a verificação completa de dependências obrigatórias e opcionais do ambiente.
@@ -112,12 +269,20 @@ pub fn provision_dependency(
 
 /// Inicia a máquina Android isolada no monitor virtual `IddCx`.
 pub fn start_android_vm(state: &DesktopAppState) -> Result<HostDashboardSnapshot, String> {
-    state.orchestrator.start_vm().map_err(|err| err.to_string())
+    state
+        .orchestrator
+        .start_vm()
+        .map_err(|err| err.to_string())?;
+    Ok(state.build_snapshot())
 }
 
 /// Encerra a máquina Android e libera recursos do host.
 pub fn stop_android_vm(state: &DesktopAppState) -> Result<HostDashboardSnapshot, String> {
-    state.orchestrator.stop_vm().map_err(|err| err.to_string())
+    state
+        .orchestrator
+        .stop_vm()
+        .map_err(|err| err.to_string())?;
+    Ok(state.build_snapshot())
 }
 
 /// Reinicia a máquina Android de forma controlada (stop -> start).
@@ -126,20 +291,26 @@ pub fn restart_android_vm(state: &DesktopAppState) -> Result<HostDashboardSnapsh
         .orchestrator
         .stop_vm()
         .map_err(|err| err.to_string())?;
-    state.orchestrator.start_vm().map_err(|err| err.to_string())
+    state
+        .orchestrator
+        .start_vm()
+        .map_err(|err| err.to_string())?;
+    Ok(state.build_snapshot())
 }
 
-/// Valida e aplica as configurações de hardware, áudio e auto-stop da máquina Android.
+/// Valida, aplica e persiste as configurações de hardware, áudio e auto-stop da VM.
 pub fn update_vm_settings(
     state: &DesktopAppState,
     settings: UpdateVmSettingsInput,
 ) -> Result<HostDashboardSnapshot, String> {
     settings.validate()?;
-    Ok(state.orchestrator.update_vm_profile(
+    state.orchestrator.update_vm_profile(
         settings.profile,
         settings.auto_stop_after_disconnect_mins,
         settings.mute_host_audio_on_stream,
-    ))
+    );
+    state.persist_current()?;
+    Ok(state.build_snapshot())
 }
 
 /// Gera um novo PIN de 6 dígitos e payload JSON de QR Code para pareamento TOFU.
@@ -161,6 +332,55 @@ pub fn generate_pairing_pin(
         .generate_pairing_challenge(trimmed_lan, normalized_ts))
 }
 
+/// Lista os pacotes Android registrados no estado do host.
+pub fn list_android_apps(state: &DesktopAppState) -> Result<Vec<InstalledAndroidApp>, String> {
+    let extra = state.extra.lock().expect("desktop extra mutex poisoned");
+    Ok(extra.installed_apps.clone())
+}
+
+/// Valida um arquivo `.apk` local, registra o pacote na lista gerenciada e persiste em disco.
+/// A invocação direta de `MuMuManager.exe control -v <idx> app install` será conectada após
+/// o merge de `crates/mumu-controller` na integração da Onda 1.
+pub fn install_android_apk(
+    state: &DesktopAppState,
+    apk_path: String,
+) -> Result<InstalledAndroidApp, String> {
+    let trimmed = apk_path.trim();
+    if trimmed.is_empty() {
+        return Err("informe o caminho do arquivo .apk".into());
+    }
+    if trimmed.contains('\0') {
+        return Err("caminho de arquivo APK inválido".into());
+    }
+    let path = Path::new(trimmed);
+    let has_apk_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+    if !has_apk_ext {
+        return Err("o arquivo selecionado deve ter extensão .apk".into());
+    }
+    if !path.is_file() {
+        return Err(format!("arquivo APK não encontrado em '{trimmed}'"));
+    }
+
+    let app = derive_app_from_apk_path(path)?;
+    {
+        let mut extra = state.extra.lock().expect("desktop extra mutex poisoned");
+        if let Some(existing) = extra
+            .installed_apps
+            .iter_mut()
+            .find(|item| item.package_name == app.package_name)
+        {
+            *existing = app.clone();
+        } else {
+            extra.installed_apps.insert(0, app.clone());
+        }
+    }
+    state.persist_current()?;
+    Ok(app)
+}
+
 /// Wrappers IPC do Tauri v2 habilitados quando a feature `tauri-runtime` está ativa.
 #[cfg(feature = "tauri-runtime")]
 pub mod tauri_commands {
@@ -172,6 +392,11 @@ pub mod tauri_commands {
         state: State<'_, DesktopAppState>,
     ) -> Result<HostDashboardSnapshot, String> {
         super::get_dashboard_snapshot(&state)
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub fn get_network_addresses() -> Result<NetworkAddresses, String> {
+        super::get_network_addresses()
     }
 
     #[tauri::command(rename_all = "snake_case")]
@@ -227,11 +452,27 @@ pub mod tauri_commands {
         super::generate_pairing_pin(&state, lan_ip, tailscale_ip)
     }
 
+    #[tauri::command(rename_all = "snake_case")]
+    pub fn list_android_apps(
+        state: State<'_, DesktopAppState>,
+    ) -> Result<Vec<InstalledAndroidApp>, String> {
+        super::list_android_apps(&state)
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub fn install_android_apk(
+        state: State<'_, DesktopAppState>,
+        apk_path: String,
+    ) -> Result<InstalledAndroidApp, String> {
+        super::install_android_apk(&state, apk_path)
+    }
+
     pub fn run_tauri_app() {
         tauri::Builder::default()
-            .manage(DesktopAppState::default())
+            .manage(DesktopAppState::open_default())
             .invoke_handler(tauri::generate_handler![
                 get_dashboard_snapshot,
+                get_network_addresses,
                 run_preflight_check,
                 provision_dependency,
                 start_android_vm,
@@ -239,6 +480,8 @@ pub mod tauri_commands {
                 restart_android_vm,
                 update_vm_settings,
                 generate_pairing_pin,
+                list_android_apps,
+                install_android_apk,
             ])
             .run(tauri::generate_context!())
             .expect("erro ao iniciar aplicativo LunaMobile Desktop");
@@ -251,6 +494,13 @@ mod tests {
     use luna_env_checker::{CheckStatus, EnvCheckError};
     use luna_host_core::{DEFAULT_CONTROL_PORT, DEFAULT_MEDIA_UDP_PORT};
     use luna_protocol::VmRuntimeState;
+    use network::{
+        classify_local_ipv4s, is_lan_ipv4, is_tailscale_ipv4, parse_ip_addr_show_output,
+        parse_ipconfig_output,
+    };
+    use std::fs;
+    use std::net::Ipv4Addr;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct StubPreflightProvider;
 
@@ -295,6 +545,19 @@ mod tests {
                 expected_sha256: None,
             })
         }
+    }
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock valid")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "lunamobile-desktop-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
     }
 
     #[test]
@@ -372,6 +635,117 @@ mod tests {
         let mut bad_fps = valid;
         bad_fps.profile.max_fps = 240;
         assert!(update_vm_settings(&state, bad_fps).is_err());
+    }
+
+    #[test]
+    fn disk_persistence_roundtrips_settings_devices_and_apps() {
+        let dir = make_temp_dir("persist");
+        let state_file = dir.join("desktop-state.json");
+        let apk_file = dir.join("Genshin_Impact.apk");
+        fs::write(&apk_file, b"fake-apk-bytes").expect("write fake apk");
+
+        let state = DesktopAppState::open_at_path(state_file.clone()).expect("open fresh state");
+        let settings = UpdateVmSettingsInput {
+            profile: VmHardwareProfile {
+                vm_index: 2,
+                cpu_cores: 8,
+                memory_mb: 6144,
+                width: 2560,
+                height: 1600,
+                dpi: 320,
+                max_fps: 120,
+                prefer_vulkan: true,
+            },
+            auto_stop_after_disconnect_mins: 30,
+            mute_host_audio_on_stream: false,
+        };
+        update_vm_settings(&state, settings.clone()).expect("save settings");
+        state
+            .record_paired_device(PairedDeviceRecord {
+                device_id: "phone-1".into(),
+                device_name: "Galaxy S24".into(),
+                cert_fingerprint_sha256: "AA:BB:CC".into(),
+                last_resolution: "2340x1080@120Hz".into(),
+            })
+            .expect("save paired device");
+        let installed = install_android_apk(&state, apk_file.to_string_lossy().into_owned())
+            .expect("install apk");
+        assert_eq!(installed.app_name, "Genshin Impact");
+        assert_eq!(installed.package_name, "com.local.genshin.impact");
+
+        // Garante que não sobrou arquivo temporário `.tmp` após escrita atômica.
+        assert!(!dir.join(".desktop-state.json.tmp").exists());
+
+        // Recarrega em nova instância e confirma persistência integral.
+        let reloaded = DesktopAppState::open_at_path(state_file.clone()).expect("reload state");
+        let snap = get_dashboard_snapshot(&reloaded).expect("snapshot reloaded");
+        assert_eq!(snap.profile, settings.profile);
+        assert_eq!(snap.auto_stop_after_disconnect_mins, 30);
+        assert!(!snap.mute_host_audio_on_stream);
+        assert_eq!(snap.paired_devices.len(), 1);
+        assert_eq!(snap.paired_devices[0].device_name, "Galaxy S24");
+
+        let apps = list_android_apps(&reloaded).expect("list reloaded apps");
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].package_name, "com.local.genshin.impact");
+
+        // Arquivo corrompido deve retornar erro explícito em vez de panic.
+        fs::write(&state_file, "{corrupt-json").expect("corrupt state file");
+        assert!(DesktopAppState::open_at_path(state_file).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_android_apk_validates_path_and_extension() {
+        let state = DesktopAppState::default();
+        assert!(install_android_apk(&state, "   ".into()).is_err());
+        assert!(install_android_apk(&state, "/tmp/not-an-app.zip".into()).is_err());
+        assert!(install_android_apk(&state, "/tmp/does-not-exist-luna.apk".into()).is_err());
+    }
+
+    #[test]
+    fn classifies_lan_and_tailscale_ipv4_ranges() {
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+
+        assert!(is_lan_ipv4(Ipv4Addr::new(192, 168, 1, 42)));
+        assert!(is_lan_ipv4(Ipv4Addr::new(10, 0, 0, 8)));
+        assert!(is_lan_ipv4(Ipv4Addr::new(172, 16, 5, 1)));
+        assert!(is_lan_ipv4(Ipv4Addr::new(172, 31, 255, 10)));
+        assert!(!is_lan_ipv4(Ipv4Addr::new(172, 32, 0, 1)));
+        assert!(!is_lan_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!is_lan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+
+        let classified = classify_local_ipv4s(&[
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 10, 2),
+            Ipv4Addr::new(10, 0, 2, 15),
+            Ipv4Addr::new(192, 168, 1, 55),
+            Ipv4Addr::new(100, 88, 12, 5),
+            Ipv4Addr::new(203, 0, 113, 10),
+        ]);
+        assert_eq!(classified.lan_ip.as_deref(), Some("192.168.1.55"));
+        assert_eq!(classified.tailscale_ip.as_deref(), Some("100.88.12.5"));
+        assert_eq!(classified.all_ipv4.len(), 4);
+    }
+
+    #[test]
+    fn parses_linux_and_windows_ip_command_outputs() {
+        let linux = "1: lo    inet 127.0.0.1/8 scope host lo\n2: eth0  inet 192.168.0.21/24 brd 192.168.0.255 scope global eth0\n3: tailscale0 inet 100.77.5.9/32 scope global tailscale0\n";
+        let parsed_linux = classify_local_ipv4s(&parse_ip_addr_show_output(linux));
+        assert_eq!(parsed_linux.lan_ip.as_deref(), Some("192.168.0.21"));
+        assert_eq!(parsed_linux.tailscale_ip.as_deref(), Some("100.77.5.9"));
+
+        let windows = "   IPv4 Address. . . . . . . . . . . : 192.168.1.88(Preferred)\r\n   Endereço IPv4. . . . . . . . . . : 100.101.102.103(Preferencial)\r\n";
+        let parsed_windows = classify_local_ipv4s(&parse_ipconfig_output(windows));
+        assert_eq!(parsed_windows.lan_ip.as_deref(), Some("192.168.1.88"));
+        assert_eq!(
+            parsed_windows.tailscale_ip.as_deref(),
+            Some("100.101.102.103")
+        );
     }
 
     #[test]
