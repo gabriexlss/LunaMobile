@@ -11,3 +11,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 luna-protocol.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
