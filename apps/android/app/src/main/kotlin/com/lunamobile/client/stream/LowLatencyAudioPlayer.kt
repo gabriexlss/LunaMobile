@@ -15,7 +15,174 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Métricas do reprodutor de áudio Opus de baixa latência (`AudioTrack` Fast Track).
+ * Resultado da decodificação de um pacote `b"LA1"` IMA-ADPCM puro-Rust (`crates/capture-audio/src/codec.rs`).
+ */
+data class DecodedAdpcmFrame(
+    val channels: Int,
+    val frames: Int,
+    val samples: ShortArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is DecodedAdpcmFrame) return false
+        return channels == other.channels &&
+            frames == other.frames &&
+            samples.contentEquals(other.samples)
+    }
+
+    override fun hashCode(): Int {
+        var result = channels
+        result = 31 * result + frames
+        result = 31 * result + samples.contentHashCode()
+        return result
+    }
+}
+
+/**
+ * Decodificador puro-Kotlin compatível byte-a-byte com `PcmOpusTocEncoder` em
+ * `crates/capture-audio/src/codec.rs`:
+ *
+ * Layout:
+ * - `[0]` (`u8`): byte Opus TOC hint (`0xE8`/`0xEC`/`0xF8`/`0xFC`)
+ * - `[1..4]` (`3 B`): magic `b"LA1"` (`0x4C, 0x41, 0x31`)
+ * - `[4]` (`u8`): contagem de canais (`1` ou `2`)
+ * - `[5..7]` (`u16 BE`): número de frames por canal
+ * - `[7 .. 7 + channels * 4]`: estado inicial por canal (`predictor: i16 BE`, `step_index: u8`, `reserved: u8`)
+ * - restante: nibbles IMA-ADPCM empacotados (amostra par no nibble baixo, ímpar no alto)
+ */
+object LunaAdpcmDecoder {
+    const val MAGIC_0: Byte = 'L'.code.toByte()
+    const val MAGIC_1: Byte = 'A'.code.toByte()
+    const val MAGIC_2: Byte = '1'.code.toByte()
+    const val HEADER_FIXED_BYTES: Int = 7
+    const val CHANNEL_STATE_BYTES: Int = 4
+
+    private val IMA_INDEX_TABLE = intArrayOf(
+        -1, -1, -1, -1, 2, 4, 6, 8,
+        -1, -1, -1, -1, 2, 4, 6, 8,
+    )
+
+    private val IMA_STEP_TABLE = intArrayOf(
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+        73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+        494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+        2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+        10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+    )
+
+    /**
+     * Identifica se o payload começa com `[toc, 'L', 'A', '1']`.
+     */
+    fun isLunaAdpcmPacket(payload: ByteArray): Boolean =
+        payload.size >= 4 &&
+            payload[1] == MAGIC_0 &&
+            payload[2] == MAGIC_1 &&
+            payload[3] == MAGIC_2
+
+    /**
+     * Decodifica um pacote `b"LA1"` em amostras `ShortArray` intercaladas (`L, R, L, R...` ou mono).
+     */
+    fun decodeToPcm16Samples(packet: ByteArray): DecodedAdpcmFrame {
+        if (packet.size < HEADER_FIXED_BYTES) {
+            throw IllegalArgumentException(
+                "pacote LA1 truncado (cabeçalho menor que $HEADER_FIXED_BYTES bytes: ${packet.size})",
+            )
+        }
+        if (!isLunaAdpcmPacket(packet)) {
+            throw IllegalArgumentException("marcador de formato LA1 inválido")
+        }
+
+        val channels = packet[4].toInt() and 0xFF
+        if (channels != 1 && channels != 2) {
+            throw IllegalArgumentException("contagem de canais inválida no pacote LA1: $channels")
+        }
+
+        val frames = ((packet[5].toInt() and 0xFF) shl 8) or (packet[6].toInt() and 0xFF)
+        val stateEnd = HEADER_FIXED_BYTES + channels * CHANNEL_STATE_BYTES
+        if (packet.size < stateEnd) {
+            throw IllegalArgumentException("pacote LA1 truncado (estado ADPCM incompleto)")
+        }
+
+        val totalSamples = frames * channels
+        val expectedNibbleBytes = (totalSamples + 1) / 2
+        val availableDataBytes = packet.size - stateEnd
+        if (availableDataBytes < expectedNibbleBytes) {
+            throw IllegalArgumentException(
+                "pacote LA1 truncado: $availableDataBytes bytes de dados, esperado $expectedNibbleBytes",
+            )
+        }
+
+        val predictors = IntArray(channels)
+        val stepIndices = IntArray(channels)
+        for (c in 0 until channels) {
+            val off = HEADER_FIXED_BYTES + c * CHANNEL_STATE_BYTES
+            val rawPred = ((packet[off].toInt() and 0xFF) shl 8) or (packet[off + 1].toInt() and 0xFF)
+            predictors[c] = rawPred.toShort().toInt()
+            val idx = packet[off + 2].toInt() and 0xFF
+            if (idx >= IMA_STEP_TABLE.size) {
+                throw IllegalArgumentException("índice de passo ADPCM fora do intervalo: $idx")
+            }
+            stepIndices[c] = idx
+        }
+
+        val out = ShortArray(totalSamples)
+        for (i in 0 until totalSamples) {
+            val byteVal = packet[stateEnd + (i / 2)].toInt() and 0xFF
+            val nibble = if (i % 2 == 0) (byteVal and 0x0F) else (byteVal ushr 4)
+            val ch = i % channels
+            val step = IMA_STEP_TABLE[stepIndices[ch]]
+            var vpdiff = step shr 3
+            if ((nibble and 4) != 0) vpdiff += step
+            if ((nibble and 2) != 0) vpdiff += step shr 1
+            if ((nibble and 1) != 0) vpdiff += step shr 2
+
+            var pred = predictors[ch]
+            if ((nibble and 8) != 0) {
+                pred -= vpdiff
+            } else {
+                pred += vpdiff
+            }
+            pred = pred.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            predictors[ch] = pred
+            stepIndices[ch] = (stepIndices[ch] + IMA_INDEX_TABLE[nibble]).coerceIn(0, IMA_STEP_TABLE.lastIndex)
+            out[i] = pred.toShort()
+        }
+
+        return DecodedAdpcmFrame(channels = channels, frames = frames, samples = out)
+    }
+
+    /**
+     * Decodifica diretamente para PCM16 estéreo Little-Endian pronto para `AudioTrack.write`.
+     * Pacotes mono são duplicados para L e R preservando duração e altura tonal.
+     */
+    fun decodeToStereoPcm16LeBytes(packet: ByteArray): ByteArray {
+        val decoded = decodeToPcm16Samples(packet)
+        val stereoBytes = ByteArray(decoded.frames * 2 * 2)
+        if (decoded.channels == 2) {
+            for (i in decoded.samples.indices) {
+                val s = decoded.samples[i].toInt()
+                val byteOff = i * 2
+                stereoBytes[byteOff] = (s and 0xFF).toByte()
+                stereoBytes[byteOff + 1] = ((s ushr 8) and 0xFF).toByte()
+            }
+        } else {
+            for (f in 0 until decoded.frames) {
+                val s = decoded.samples[f].toInt()
+                val lo = (s and 0xFF).toByte()
+                val hi = ((s ushr 8) and 0xFF).toByte()
+                val byteOff = f * 4
+                stereoBytes[byteOff] = lo
+                stereoBytes[byteOff + 1] = hi
+                stereoBytes[byteOff + 2] = lo
+                stereoBytes[byteOff + 3] = hi
+            }
+        }
+        return stereoBytes
+    }
+}
+
+/**
+ * Métricas do reprodutor de áudio de baixa latência (`AudioTrack` Fast Track + `LA1`/Opus).
  */
 data class AudioPlayerStats(
     val isRunning: Boolean = false,
@@ -25,6 +192,8 @@ data class AudioPlayerStats(
     val bufferedFrames: Int = 0,
     val bufferedDurationMs: Int = 0,
     val playedFrames: Long = 0L,
+    val adpcmFramesPlayed: Long = 0L,
+    val opusFramesPlayed: Long = 0L,
     val droppedBurstFrames: Long = 0L,
     val droppedLateFrames: Long = 0L,
     val underrunCount: Long = 0L,
@@ -33,7 +202,7 @@ data class AudioPlayerStats(
 )
 
 /**
- * Micro-jitter buffer adaptativo para quadros Opus de 10 ms: mantém fila máxima de ~30–40 ms
+ * Micro-jitter buffer adaptativo para quadros de 10 ms: mantém fila máxima de ~30–40 ms
  * descartando os quadros mais antigos durante rajadas de rede para que o áudio nunca atrase em
  * relação ao toque e ao vídeo.
  */
@@ -161,7 +330,8 @@ class AdaptiveAudioJitterBuffer(
 
 /**
  * Reprodutor de áudio de baixa latência combinando:
- * - `MediaCodec` (`audio/opus`) com headers CSD padrão (`OpusHead` 19 bytes + `codecDelayNs` + `seekPreRollNs`)
+ * - Decodificação automática **puro-Kotlin `b"LA1"` IMA-ADPCM** (paridade exata com `crates/capture-audio/src/codec.rs`)
+ * - Fallback lazy para **`MediaCodec` (`audio/opus`)** com headers CSD padrão (`OpusHead` 19B + `codecDelayNs` + `seekPreRollNs`)
  * - `AdaptiveAudioJitterBuffer` (fila máxima ~35 ms descartando quadros antigos em rajadas)
  * - `AudioTrack` em `PERFORMANCE_MODE_LOW_LATENCY` (AAudio *Fast Track*), 48 kHz estéreo PCM 16-bit
  *   com `AudioAttributes.USAGE_GAME`.
@@ -179,6 +349,8 @@ class LowLatencyAudioPlayer(
     private val lifecycleLock = Any()
     private val running = AtomicBoolean(false)
     private val playedFrames = AtomicLong(0L)
+    private val adpcmFramesPlayed = AtomicLong(0L)
+    private val opusFramesPlayed = AtomicLong(0L)
     private val decodeErrors = AtomicLong(0L)
     private val statsSnapshot = AtomicReference(AudioPlayerStats())
 
@@ -190,6 +362,7 @@ class LowLatencyAudioPlayer(
 
     private var audioTrack: AudioTrack? = null
     private var opusDecoder: MediaCodec? = null
+    private var opusInitFailed = false
     private var playbackThread: Thread? = null
     private var lowLatencyTrackActive = false
     private var lastErrorMessage: String? = null
@@ -198,7 +371,8 @@ class LowLatencyAudioPlayer(
         get() = running.get()
 
     /**
-     * Inicializa o `AudioTrack` Fast Track e o decodificador `MediaCodec` (`audio/opus`).
+     * Inicializa o `AudioTrack` Fast Track. O decoder `MediaCodec` (`audio/opus`) é criado sob
+     * demanda apenas se chegarem pacotes Opus padrão (fora do marcador `b"LA1"`).
      */
     fun start(): Boolean = synchronized(lifecycleLock) {
         stopLocked()
@@ -211,17 +385,11 @@ class LowLatencyAudioPlayer(
             return false
         }
 
-        val decoder = createAndStartOpusDecoder()
-        if (decoder == null) {
-            runCatching { track.release() }
-            publishStats()
-            return false
-        }
-
         lowLatencyTrackActive =
             track.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
         audioTrack = track
-        opusDecoder = decoder
+        opusDecoder = null
+        opusInitFailed = false
         lastErrorMessage = null
         jitterBuffer.clear()
         running.set(true)
@@ -232,7 +400,7 @@ class LowLatencyAudioPlayer(
             return false
         }
 
-        val worker = Thread({ playbackLoop(decoder, track) }, PLAYBACK_THREAD_NAME).apply {
+        val worker = Thread({ playbackLoop(track) }, PLAYBACK_THREAD_NAME).apply {
             isDaemon = true
             priority = Thread.MAX_PRIORITY
         }
@@ -244,7 +412,8 @@ class LowLatencyAudioPlayer(
     }
 
     /**
-     * Enfileira um pacote `AudioFramePacket` (Opus 48 kHz estéreo) no micro-jitter buffer adaptativo.
+     * Enfileira um pacote `AudioFramePacket` (`b"LA1"` IMA-ADPCM ou Opus 48 kHz estéreo)
+     * no micro-jitter buffer adaptativo.
      */
     fun submitAudioPacket(packet: AudioFramePacket) {
         if (!running.get() || packet.opusData.isEmpty()) return
@@ -295,6 +464,7 @@ class LowLatencyAudioPlayer(
 
         val decoder = opusDecoder
         opusDecoder = null
+        opusInitFailed = false
         if (decoder != null) {
             runCatching { decoder.stop() }
             runCatching { decoder.release() }
@@ -345,7 +515,9 @@ class LowLatencyAudioPlayer(
             .build()
     }.getOrNull()
 
-    private fun createAndStartOpusDecoder(): MediaCodec? {
+    private fun getOrCreateOpusDecoder(): MediaCodec? {
+        opusDecoder?.let { return it }
+        if (opusInitFailed) return null
         var codec: MediaCodec? = null
         return try {
             val format = buildOpusMediaFormat(
@@ -357,15 +529,17 @@ class LowLatencyAudioPlayer(
             codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
             codec.configure(format, null, null, 0)
             codec.start()
+            opusDecoder = codec
             codec
         } catch (e: Exception) {
             runCatching { codec?.release() }
+            opusInitFailed = true
             lastErrorMessage = "Falha ao configurar decoder audio/opus: ${e.message}"
             null
         }
     }
 
-    private fun playbackLoop(decoder: MediaCodec, track: AudioTrack) {
+    private fun playbackLoop(track: AudioTrack) {
         runCatching {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         }
@@ -378,32 +552,45 @@ class LowLatencyAudioPlayer(
             val nextPacket = jitterBuffer.poll()
             if (nextPacket != null) {
                 didWork = true
-                feedOpusPacket(decoder, nextPacket)
+                if (LunaAdpcmDecoder.isLunaAdpcmPacket(nextPacket.opusData)) {
+                    decodeAndWriteAdpcm(track, nextPacket.opusData)
+                } else {
+                    val decoder = getOrCreateOpusDecoder()
+                    if (decoder != null) {
+                        feedOpusPacket(decoder, nextPacket)
+                    } else {
+                        decodeErrors.incrementAndGet()
+                    }
+                }
             }
 
-            try {
-                while (running.get()) {
-                    val outIndex = decoder.dequeueOutputBuffer(info, if (didWork) 0L else DRAIN_WAIT_US)
-                    if (outIndex < 0) break
-                    didWork = true
-                    if (info.size > 0) {
-                        val outBuf = decoder.getOutputBuffer(outIndex)
-                        if (outBuf != null) {
-                            if (scratchPcm.size < info.size) {
-                                scratchPcm = ByteArray(info.size)
+            val activeOpus = opusDecoder
+            if (activeOpus != null) {
+                try {
+                    while (running.get()) {
+                        val outIndex = activeOpus.dequeueOutputBuffer(info, if (didWork) 0L else DRAIN_WAIT_US)
+                        if (outIndex < 0) break
+                        didWork = true
+                        if (info.size > 0) {
+                            val outBuf = activeOpus.getOutputBuffer(outIndex)
+                            if (outBuf != null) {
+                                if (scratchPcm.size < info.size) {
+                                    scratchPcm = ByteArray(info.size)
+                                }
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                outBuf.get(scratchPcm, 0, info.size)
+                                writePcmNonBlocking(track, scratchPcm, info.size)
+                                playedFrames.incrementAndGet()
+                                opusFramesPlayed.incrementAndGet()
                             }
-                            outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            outBuf.get(scratchPcm, 0, info.size)
-                            writePcmNonBlocking(track, scratchPcm, info.size)
-                            playedFrames.incrementAndGet()
                         }
+                        activeOpus.releaseOutputBuffer(outIndex, false)
                     }
-                    decoder.releaseOutputBuffer(outIndex, false)
+                } catch (e: Exception) {
+                    decodeErrors.incrementAndGet()
+                    lastErrorMessage = "Erro no loop audio/opus: ${e.message}"
                 }
-            } catch (e: Exception) {
-                decodeErrors.incrementAndGet()
-                lastErrorMessage = "Erro no loop audio/opus: ${e.message}"
             }
 
             if (!didWork && running.get()) {
@@ -414,6 +601,18 @@ class LowLatencyAudioPlayer(
                     break
                 }
             }
+        }
+    }
+
+    private fun decodeAndWriteAdpcm(track: AudioTrack, payload: ByteArray) {
+        try {
+            val pcmBytes = LunaAdpcmDecoder.decodeToStereoPcm16LeBytes(payload)
+            writePcmNonBlocking(track, pcmBytes, pcmBytes.size)
+            playedFrames.incrementAndGet()
+            adpcmFramesPlayed.incrementAndGet()
+        } catch (e: Exception) {
+            decodeErrors.incrementAndGet()
+            lastErrorMessage = "Erro ao decodificar pacote LA1 IMA-ADPCM: ${e.message}"
         }
     }
 
@@ -473,6 +672,8 @@ class LowLatencyAudioPlayer(
                 bufferedFrames = jitterBuffer.bufferedFrames,
                 bufferedDurationMs = jitterBuffer.bufferedDurationMs,
                 playedFrames = playedFrames.get(),
+                adpcmFramesPlayed = adpcmFramesPlayed.get(),
+                opusFramesPlayed = opusFramesPlayed.get(),
                 droppedBurstFrames = jitterBuffer.droppedBurstFrames,
                 droppedLateFrames = jitterBuffer.droppedLateFrames,
                 underrunCount = jitterBuffer.underrunCount,
