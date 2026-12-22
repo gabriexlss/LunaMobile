@@ -3,14 +3,27 @@
 //! Integra `env-checker`, `mumu-controller`, `capture-video`, `capture-audio`, `adb-touch`
 //! e os servidores de controle/mídia (`mTLS 1.3` + `AEAD-UDP`) consumidos por `apps/desktop`.
 
+pub mod control_server;
+pub mod discovery;
+pub mod security;
+pub mod udp_media;
+
+use discovery::{discover_local_network_addresses, LocalNetworkAddresses};
 use luna_capture_video::GpuVendorBackend;
 use luna_env_checker::{
     DependencyId, DependencyStatusItem, PreflightProvider, PreflightReport, SystemPreflightProvider,
 };
 use luna_mumu_controller::VmHardwareProfile;
 use luna_protocol::{ClientCapabilities, VmRuntimeState};
+use rand::rngs::OsRng;
+use rand::Rng;
+use security::{
+    derive_device_id, normalize_fingerprint, ActivePairingChallenge, HostIdentity, TrustStore,
+};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::Instant;
 use thiserror::Error;
 
 pub const DEFAULT_CONTROL_PORT: u16 = 47984;
@@ -23,6 +36,10 @@ pub enum HostCoreError {
     MandatoryDependenciesMissing,
     #[error("erro de verificação de ambiente: {0}")]
     EnvCheck(#[from] luna_env_checker::EnvCheckError),
+    #[error("erro de segurança/identidade: {0}")]
+    Security(String),
+    #[error("erro de I/O: {0}")]
+    Io(#[from] std::io::Error),
     #[error("erro interno de estado: {0}")]
     InternalState(String),
 }
@@ -61,11 +78,13 @@ struct MutableHostState {
     auto_stop_mins: u16,
     mute_host_audio: bool,
     active_client: Option<String>,
-    paired_devices: Vec<PairedDeviceRecord>,
+    trust_store: TrustStore,
+    active_pairing: Option<ActivePairingChallenge>,
 }
 
 pub struct LunaHostOrchestrator {
     preflight: Box<dyn PreflightProvider>,
+    host_identity: HostIdentity,
     state: Mutex<MutableHostState>,
 }
 
@@ -77,17 +96,57 @@ impl Default for LunaHostOrchestrator {
 
 impl LunaHostOrchestrator {
     pub fn new(preflight: Box<dyn PreflightProvider>) -> Self {
+        let host_identity = HostIdentity::generate("LunaMobile-Host")
+            .expect("ECDSA P-256 host identity generation should succeed");
         Self {
             preflight,
+            host_identity,
             state: Mutex::new(MutableHostState {
                 vm_state: VmRuntimeState::Stopped,
                 profile: VmHardwareProfile::default(),
                 auto_stop_mins: 10,
                 mute_host_audio: true,
                 active_client: None,
-                paired_devices: Vec::new(),
+                trust_store: TrustStore::in_memory(),
+                active_pairing: None,
             }),
         }
+    }
+
+    /// Cria o orquestrador carregando/persistindo certificado do host e trust store em disco.
+    pub fn with_storage(
+        preflight: Box<dyn PreflightProvider>,
+        identity_dir: &Path,
+        trust_store_path: &Path,
+        common_name: &str,
+    ) -> Result<Self, HostCoreError> {
+        let host_identity = HostIdentity::load_or_generate(identity_dir, common_name)?;
+        let trust_store = TrustStore::load_or_create(trust_store_path)?;
+        Ok(Self {
+            preflight,
+            host_identity,
+            state: Mutex::new(MutableHostState {
+                vm_state: VmRuntimeState::Stopped,
+                profile: VmHardwareProfile::default(),
+                auto_stop_mins: 10,
+                mute_host_audio: true,
+                active_client: None,
+                trust_store,
+                active_pairing: None,
+            }),
+        })
+    }
+
+    pub fn host_identity(&self) -> &HostIdentity {
+        &self.host_identity
+    }
+
+    pub fn host_cert_fingerprint_sha256(&self) -> &str {
+        &self.host_identity.fingerprint_sha256
+    }
+
+    pub fn discover_network_addresses(&self) -> LocalNetworkAddresses {
+        discover_local_network_addresses()
     }
 
     pub fn run_preflight(&self) -> Result<PreflightReport, HostCoreError> {
@@ -112,7 +171,7 @@ impl LunaHostOrchestrator {
             profile: st.profile.clone(),
             auto_stop_after_disconnect_mins: st.auto_stop_mins,
             mute_host_audio_on_stream: st.mute_host_audio,
-            paired_devices: st.paired_devices.clone(),
+            paired_devices: st.trust_store.devices().to_vec(),
         }
     }
 
@@ -156,25 +215,102 @@ impl LunaHostOrchestrator {
         Ok(self.snapshot())
     }
 
+    /// Gera um PIN CSPRNG de 6 dígitos com expiração real de 120s e payload JSON de QR Code.
     pub fn generate_pairing_challenge(
         &self,
         lan_ip: &str,
         tailscale_ip: Option<&str>,
     ) -> PairingChallenge {
-        let pin = "482915".to_string(); // será substituído por CSPRNG por @worker-host-net na Onda 1
-        let qr_payload = serde_json::json!({
-            "app": "LunaMobile",
-            "version": 1,
-            "lan_ip": lan_ip,
-            "tailscale_ip": tailscale_ip,
-            "port": DEFAULT_CONTROL_PORT,
-            "pin": pin,
-        });
-        PairingChallenge {
-            pin_code: pin,
-            qr_payload_json: qr_payload.to_string(),
-            expires_in_secs: 120,
+        let active = ActivePairingChallenge::generate(
+            lan_ip,
+            tailscale_ip,
+            DEFAULT_CONTROL_PORT,
+            &self.host_identity.fingerprint_sha256,
+        );
+        let public = active.to_public();
+        let mut st = self.state.lock().expect("host mutex poisoned");
+        st.active_pairing = Some(active);
+        public
+    }
+
+    /// Valida o `PairRequest` recebido no canal TLS 1.3 e persiste o dispositivo confiável.
+    pub fn verify_and_pair_device(
+        &self,
+        device_name: &str,
+        pin_hmac_hex: &str,
+        client_cert_fingerprint: Option<&str>,
+        last_resolution: Option<&str>,
+    ) -> Result<PairedDeviceRecord, String> {
+        let mut st = self.state.lock().expect("host mutex poisoned");
+        let Some(active) = st.active_pairing.as_mut() else {
+            return Err(security::PairingRejectReason::NoActiveChallenge
+                .message()
+                .to_string());
+        };
+
+        if let Err(reason) = active.verify_pair_request(device_name, pin_hmac_hex, Instant::now()) {
+            return Err(reason.message().to_string());
         }
+
+        let resolution = last_resolution
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{}x{}", st.profile.width, st.profile.height));
+        let fingerprint = client_cert_fingerprint
+            .map(normalize_fingerprint)
+            .unwrap_or_default();
+        let record = PairedDeviceRecord {
+            device_id: derive_device_id(device_name, client_cert_fingerprint),
+            device_name: device_name.to_string(),
+            cert_fingerprint_sha256: fingerprint,
+            last_resolution: resolution,
+        };
+
+        st.trust_store
+            .upsert(record.clone())
+            .map_err(|e| format!("falha ao persistir dispositivo confiável: {e}"))?;
+        st.active_pairing = None;
+        Ok(record)
+    }
+
+    pub fn is_device_fingerprint_trusted(&self, fingerprint_sha256: &str) -> bool {
+        let st = self.state.lock().expect("host mutex poisoned");
+        st.trust_store.is_fingerprint_trusted(fingerprint_sha256)
+    }
+
+    /// Aloca um `session_id` não-nulo de 24 bits (`1..=0x00FF_FFFF`) usando CSPRNG.
+    pub fn allocate_session_id(&self) -> u32 {
+        OsRng.gen_range(1..=udp_media::MAX_SESSION_ID_24BIT)
+    }
+
+    pub fn mark_session_streaming(
+        &self,
+        client_name: String,
+        width: u16,
+        height: u16,
+        fps: u8,
+    ) -> HostDashboardSnapshot {
+        {
+            let mut st = self.state.lock().expect("host mutex poisoned");
+            st.vm_state = VmRuntimeState::Streaming;
+            st.active_client = Some(client_name);
+            st.profile.width = width;
+            st.profile.height = height;
+            st.profile.max_fps = fps.clamp(30, 144);
+        }
+        self.snapshot()
+    }
+
+    pub fn mark_session_stopped(&self, shutdown_vm: bool) -> HostDashboardSnapshot {
+        {
+            let mut st = self.state.lock().expect("host mutex poisoned");
+            st.active_client = None;
+            st.vm_state = if shutdown_vm {
+                VmRuntimeState::Stopped
+            } else {
+                VmRuntimeState::RunningVirtualDisplay
+            };
+        }
+        self.snapshot()
     }
 
     /// Avalia política de proteção dos 16 GB de RAM do host Windows.
@@ -221,5 +357,27 @@ mod tests {
             VmRuntimeState::Streaming,
             90
         ));
+    }
+
+    #[test]
+    fn pairing_challenge_uses_csprng_and_includes_host_fingerprint() {
+        let orch = LunaHostOrchestrator::default();
+        let challenge = orch.generate_pairing_challenge("192.168.1.20", Some("100.80.1.2"));
+        assert_eq!(challenge.pin_code.len(), 6);
+        assert!(challenge.pin_code.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(challenge.expires_in_secs, 120);
+
+        let qr: serde_json::Value =
+            serde_json::from_str(&challenge.qr_payload_json).expect("valid qr json");
+        assert_eq!(qr["app"], "LunaMobile");
+        assert_eq!(qr["version"], 1);
+        assert_eq!(qr["lan_ip"], "192.168.1.20");
+        assert_eq!(qr["tailscale_ip"], "100.80.1.2");
+        assert_eq!(qr["port"], DEFAULT_CONTROL_PORT);
+        assert_eq!(qr["pin"], challenge.pin_code);
+        assert_eq!(
+            qr["cert_fingerprint_sha256"],
+            orch.host_cert_fingerprint_sha256()
+        );
     }
 }
