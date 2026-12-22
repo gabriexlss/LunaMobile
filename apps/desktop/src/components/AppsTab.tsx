@@ -7,7 +7,18 @@ interface AppsTabProps {
   loading: boolean;
   installing: boolean;
   onRefresh: () => void;
-  onInstallApk: (fileName: string) => void;
+  onInstallApk: (apkPath: string) => void;
+}
+
+function validateApkPathInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "Informe o caminho de um arquivo .apk ou use Procurar.";
+  }
+  if (!/\.apk$/i.test(trimmed)) {
+    return "O arquivo precisa terminar com a extensão .apk.";
+  }
+  return null;
 }
 
 export function AppsTab({
@@ -18,6 +29,8 @@ export function AppsTab({
   onInstallApk,
 }: AppsTabProps) {
   const [query, setQuery] = useState("");
+  const [apkPath, setApkPath] = useState("");
+  const [pathError, setPathError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredApps = useMemo(() => {
@@ -33,13 +46,79 @@ export function AppsTab({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      onInstallApk(file.name);
+      setApkPath(file.name);
+      setPathError(validateApkPathInput(file.name));
       e.target.value = "";
     }
   };
 
+  const handleInstallSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const validationError = validateApkPathInput(apkPath);
+    if (validationError) {
+      setPathError(validationError);
+      return;
+    }
+    setPathError(null);
+    onInstallApk(apkPath.trim());
+    setApkPath("");
+  };
+
   return (
     <div className="stack-lg">
+      <section className="card apk-install-card">
+        <form className="apk-form" onSubmit={handleInstallSubmit} noValidate>
+          <div className="apk-field-wrap">
+            <label htmlFor="apk-path-input" className="field-label">
+              Instalar pacote local (.apk)
+            </label>
+            <input
+              id="apk-path-input"
+              type="text"
+              className={`input mono ${pathError ? "input-invalid" : ""}`}
+              placeholder="C:\Downloads\jogo.apk ou /caminho/jogo.apk"
+              value={apkPath}
+              onChange={(e) => {
+                const next = e.target.value;
+                setApkPath(next);
+                if (pathError) {
+                  setPathError(validateApkPathInput(next));
+                }
+              }}
+              aria-invalid={pathError !== null}
+            />
+            {pathError && <span className="field-error">{pathError}</span>}
+          </div>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".apk"
+            className="sr-only"
+            onChange={handleFileChange}
+          />
+
+          <div className="apk-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={installing}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              Procurar...
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={installing || apkPath.trim().length === 0}
+            >
+              <UploadIcon className="icon-sm" />
+              {installing ? "Instalando APK..." : "Instalar .apk"}
+            </button>
+          </div>
+        </form>
+      </section>
+
       <section className="card toolbar-card">
         <div className="toolbar-left">
           <input
@@ -55,33 +134,15 @@ export function AppsTab({
           </span>
         </div>
 
-        <div className="summary-actions">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={loading}
-            onClick={onRefresh}
-          >
-            <RefreshIcon className={`icon-sm ${loading ? "spin" : ""}`} />
-            Atualizar Lista
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".apk"
-            className="sr-only"
-            onChange={handleFileChange}
-          />
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={installing}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <UploadIcon className="icon-sm" />
-            {installing ? "Instalando APK..." : "Instalar .apk"}
-          </button>
-        </div>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={loading}
+          onClick={onRefresh}
+        >
+          <RefreshIcon className={`icon-sm ${loading ? "spin" : ""}`} />
+          Atualizar Lista
+        </button>
       </section>
 
       <section className="card list-card">

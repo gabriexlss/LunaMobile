@@ -1,26 +1,49 @@
-import { useEffect, useState } from "react";
-import type { HostDashboardSnapshot, PairingChallenge } from "../types";
-import { CopyIcon, QrCodeIcon, SmartphoneIcon } from "./Icons";
+import { useEffect, useRef, useState } from "react";
+import type {
+  HostDashboardSnapshot,
+  NetworkAddresses,
+  PairingChallenge,
+} from "../types";
+import { CopyIcon, QrCodeIcon, RefreshIcon, SmartphoneIcon } from "./Icons";
 import { QrCodeBox } from "./QrCodeBox";
 
 interface PairingTabProps {
   snapshot: HostDashboardSnapshot;
+  networkAddresses: NetworkAddresses | null;
+  detectingNetwork: boolean;
   challenge: PairingChallenge | null;
   generating: boolean;
+  onDetectNetwork: () => void;
   onGenerate: (lanIp: string, tailscaleIp: string | null) => void;
   onCopy: (text: string, label: string) => void;
 }
 
 export function PairingTab({
   snapshot,
+  networkAddresses,
+  detectingNetwork,
   challenge,
   generating,
+  onDetectNetwork,
   onGenerate,
   onCopy,
 }: PairingTabProps) {
   const [lanIp, setLanIp] = useState("192.168.1.100");
-  const [tailscaleIp, setTailscaleIp] = useState("100.64.0.12");
+  const [tailscaleIp, setTailscaleIp] = useState("");
   const [remainingSecs, setRemainingSecs] = useState(0);
+  const userEditedLan = useRef(false);
+  const userEditedTs = useRef(false);
+
+  // Preenche automaticamente com os IPs detectados sem sobrescrever edições manuais.
+  useEffect(() => {
+    if (!networkAddresses) return;
+    if (!userEditedLan.current && networkAddresses.lan_ip) {
+      setLanIp(networkAddresses.lan_ip);
+    }
+    if (!userEditedTs.current) {
+      setTailscaleIp(networkAddresses.tailscale_ip ?? "");
+    }
+  }, [networkAddresses]);
 
   useEffect(() => {
     if (!challenge) {
@@ -33,6 +56,12 @@ export function PairingTab({
     }, 1000);
     return () => window.clearInterval(timer);
   }, [challenge]);
+
+  const handleRedetect = () => {
+    userEditedLan.current = false;
+    userEditedTs.current = false;
+    onDetectNetwork();
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -52,33 +81,60 @@ export function PairingTab({
             <div>
               <h3 className="card-title">Endereços de Rede</h3>
               <p className="muted-xs">
-                Defina os IPs anunciados no QR Code para Wi-Fi local (LAN) ou acesso remoto 4G/5G (Tailscale).
+                IPs detectados automaticamente pelo host para Wi-Fi local (LAN) ou acesso remoto 4G/5G (Tailscale).
               </p>
             </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={detectingNetwork}
+              onClick={handleRedetect}
+            >
+              <RefreshIcon className={`icon-xs ${detectingNetwork ? "spin" : ""}`} />
+              {detectingNetwork ? "Detectando..." : "Detectar IPs"}
+            </button>
           </div>
 
           <form className="stack-md" onSubmit={handleSubmit}>
             <div className="form-group">
-              <label htmlFor="lan-ip">IP LAN (Wi-Fi Local)</label>
+              <div className="label-row">
+                <label htmlFor="lan-ip">IP LAN (Wi-Fi Local)</label>
+                {networkAddresses?.lan_ip && (
+                  <span className="chip chip-ok">Auto-detectado</span>
+                )}
+              </div>
               <input
                 id="lan-ip"
                 type="text"
                 className="input mono"
                 value={lanIp}
-                onChange={(e) => setLanIp(e.target.value)}
+                onChange={(e) => {
+                  userEditedLan.current = true;
+                  setLanIp(e.target.value);
+                }}
                 placeholder="192.168.1.100"
                 required
               />
             </div>
 
             <div className="form-group">
-              <label htmlFor="tailscale-ip">IP Tailscale (Opcional — 100.64.0.0/10)</label>
+              <div className="label-row">
+                <label htmlFor="tailscale-ip">IP Tailscale (Opcional — 100.64.0.0/10)</label>
+                {networkAddresses?.tailscale_ip ? (
+                  <span className="chip chip-accent">Tailscale CGNAT</span>
+                ) : (
+                  <span className="chip chip-neutral">Não detectado</span>
+                )}
+              </div>
               <input
                 id="tailscale-ip"
                 type="text"
                 className="input mono"
                 value={tailscaleIp}
-                onChange={(e) => setTailscaleIp(e.target.value)}
+                onChange={(e) => {
+                  userEditedTs.current = true;
+                  setTailscaleIp(e.target.value);
+                }}
                 placeholder="100.x.y.z"
               />
             </div>

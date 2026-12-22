@@ -1244,3 +1244,88 @@ input[type="range"] {
     width: auto;
   }
 }
+
+/* Wave 1: First-Run Setup Banner & Progress */
+.setup-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 15px 18px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.13), rgba(56, 189, 248, 0.08));
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+.setup-banner-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.setup-kicker {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #fbbf24;
+  margin-bottom: 2px;
+}
+
+.setup-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #22c55e);
+  transition: width 220ms ease;
+}
+
+/* Wave 1: APK Path Install Form */
+.apk-install-card {
+  padding: 16px 18px;
+}
+
+.apk-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.apk-field-wrap {
+  flex: 1;
+  min-width: 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.apk-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.input-invalid {
+  border-color: rgba(239, 68, 68, 0.65);
+}
+
+.field-error {
+  font-size: 11.5px;
+  color: #fca5a5;
+}

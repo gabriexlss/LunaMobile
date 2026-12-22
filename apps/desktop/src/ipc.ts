@@ -4,6 +4,7 @@ import type {
   DependencyStatusItem,
   HostDashboardSnapshot,
   InstalledAndroidApp,
+  NetworkAddresses,
   PairingChallenge,
   PreflightReport,
   UpdateVmSettingsInput,
@@ -284,17 +285,41 @@ export async function generatePairingPin(
   };
 }
 
+export async function getNetworkAddresses(): Promise<NetworkAddresses> {
+  if (isTauriRuntime()) {
+    return invoke<NetworkAddresses>("get_network_addresses");
+  }
+  await delay(100);
+  return {
+    lan_ip: "192.168.1.42",
+    tailscale_ip: "100.88.12.5",
+    all_ipv4: ["192.168.1.42", "100.88.12.5"],
+  };
+}
+
 export async function listInstalledApps(): Promise<InstalledAndroidApp[]> {
-  // Ponto de extensão para integração com MuMuManager na Onda 1.
+  if (isTauriRuntime()) {
+    return invoke<InstalledAndroidApp[]>("list_android_apps");
+  }
   await delay(140);
   return mockApps.map((a) => ({ ...a }));
 }
 
 export async function installApkPackage(
-  fileName: string
+  apkPath: string
 ): Promise<InstalledAndroidApp> {
-  await delay(500);
-  const cleanName = fileName.replace(/\.apk$/i, "").trim() || "App Instalado";
+  if (isTauriRuntime()) {
+    return invoke<InstalledAndroidApp>("install_android_apk", {
+      apk_path: apkPath,
+    });
+  }
+  await delay(420);
+  const trimmed = apkPath.trim();
+  if (!trimmed || !/\.apk$/i.test(trimmed)) {
+    throw new Error("O arquivo selecionado deve ter extensão .apk.");
+  }
+  const baseName = trimmed.split(/[/\\]/).pop() ?? trimmed;
+  const cleanName = baseName.replace(/\.apk$/i, "").replace(/[_-]+/g, " ").trim() || "App Instalado";
   const slug = cleanName
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ".")
@@ -304,6 +329,9 @@ export async function installApkPackage(
     app_name: cleanName,
     version: "1.0.0",
   };
-  mockApps = [installed, ...mockApps];
+  mockApps = [
+    installed,
+    ...mockApps.filter((item) => item.package_name !== installed.package_name),
+  ];
   return installed;
 }
