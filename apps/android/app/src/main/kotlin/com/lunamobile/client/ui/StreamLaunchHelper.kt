@@ -130,6 +130,11 @@ object StreamConfigResolver {
                 bitrateKbps = prefs.bitrateMbps * 1000,
                 codec = effectiveCodec,
                 muteHostSpeakers = prefs.muteHostSpeakers,
+                certFingerprintSha256 = host.certFingerprintSha256,
+                tailscaleAddress = host.tailscaleAddress,
+                launchPackage = launchPackage?.takeIf { it.isNotBlank() },
+                targetDpi = capabilities.densityDpi,
+                showLatencyStats = prefs.showLatencyStats,
             ),
         )
         return baseIntent.apply {

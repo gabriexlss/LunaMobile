@@ -215,18 +215,27 @@ class LunaWireProtocolTest {
             LunaControlCodec.decodeClientJson(idrJson),
         )
 
+        val sampleKeyHex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
         val sessionReady = HostControlMessage.SessionReady(
             sessionId = 0x00AB_CDEF,
             udpPort = LunaProtocolConstants.DEFAULT_MEDIA_UDP_PORT,
             actualWidth = 2560,
             actualHeight = 1600,
             codec = VideoCodecId.Hevc,
+            udpKeyHex = sampleKeyHex,
         )
         val readyFrame = LunaControlCodec.encodeHostFrame(sessionReady)
         val readyJson = readyFrame.decodeToString(startIndex = 4, endIndex = readyFrame.size)
         assertTrue(readyJson.contains("\"type\":\"session_ready\""))
         assertTrue(readyJson.contains("\"codec\":\"hevc\""))
+        assertTrue(readyJson.contains("\"udp_key_hex\":\"$sampleKeyHex\""))
         assertEquals(sessionReady, LunaControlCodec.decodeHostFrame(readyFrame))
+
+        val legacyReadyJson =
+            """{"type":"session_ready","session_id":7,"udp_port":47998,"actual_width":1920,"actual_height":1080,"codec":"h264"}"""
+        val decodedLegacy = LunaControlCodec.decodeHostJson(legacyReadyJson) as HostControlMessage.SessionReady
+        assertEquals("", decodedLegacy.udpKeyHex)
+        assertEquals(VideoCodecId.H264, decodedLegacy.codec)
 
         val pairRejected = HostControlMessage.PairResponse(accepted = false, reason = null)
         val pairJson = LunaControlCodec.encodeHostJson(pairRejected)

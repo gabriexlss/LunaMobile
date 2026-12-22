@@ -738,6 +738,7 @@ sealed class HostControlMessage {
         @SerialName("actual_width") val actualWidth: Int,
         @SerialName("actual_height") val actualHeight: Int,
         val codec: VideoCodecId,
+        @SerialName("udp_key_hex") val udpKeyHex: String = "",
     ) : HostControlMessage()
 
     @Serializable

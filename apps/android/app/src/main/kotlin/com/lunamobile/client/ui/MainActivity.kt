@@ -182,6 +182,15 @@ private fun LunaAppRoot(
     }
 
     fun launchStream(host: SavedHost, launchPackage: String? = null) {
+        if (!host.isPaired || host.certFingerprintSha256.isBlank()) {
+            pairingDialogState = PairingDialogState(initialHost = host)
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "Pareie \"${host.name}\" via PIN ou QR Code antes de conectar.",
+                )
+            }
+            return
+        }
         val status = connectivityMap[host.id]
         val intent = StreamConfigResolver.buildStreamIntent(
             context = context,

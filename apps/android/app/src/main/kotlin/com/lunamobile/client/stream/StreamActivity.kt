@@ -35,6 +35,7 @@ import kotlin.math.roundToInt
 
 /**
  * Parâmetros tipados de inicialização da sessão de streaming passados pela `MainActivity`.
+ * Novos campos da Onda 2 possuem valores padrão para manter 100% de retrocompatibilidade.
  */
 data class StreamLaunchArgs(
     val hostAddress: String,
@@ -47,6 +48,11 @@ data class StreamLaunchArgs(
     val bitrateKbps: Int = 20_000,
     val codec: VideoCodecId = VideoCodecId.H264,
     val muteHostSpeakers: Boolean = true,
+    val certFingerprintSha256: String = "",
+    val tailscaleAddress: String? = null,
+    val launchPackage: String? = null,
+    val targetDpi: Int = 0,
+    val showLatencyStats: Boolean = false,
 )
 
 /**
@@ -59,6 +65,7 @@ data class StreamOverlayStats(
     val codec: VideoCodecId,
     val lowLatencyEnabled: Boolean,
     val rttMs: Float? = null,
+    val statusNote: String? = null,
 )
 
 /**
@@ -78,8 +85,8 @@ interface StreamSessionCallbacks {
 
 /**
  * Activity imersiva borda-a-borda com `SurfaceView` dedicada preservando aspect ratio,
- * captura multi-touch de até 10 dedos, pipeline `HardwareVideoDecoder` / `LowLatencyAudioPlayer`
- * e HUD retrátil leve acionado pelo botão Voltar ou pelo botão discreto no canto superior.
+ * captura multi-touch de até 10 dedos, pipeline `HardwareVideoDecoder` / `LowLatencyAudioPlayer`,
+ * sessão E2E via `StreamSessionController` e HUD retrátil leve acionado pelo botão Voltar ou `≡`.
  */
 class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var launchArgs: StreamLaunchArgs
@@ -87,6 +94,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
     private lateinit var hudToggleButton: TextView
     private lateinit var statsBadge: TextView
+    private lateinit var statusPill: TextView
     private lateinit var hudScrim: View
     private lateinit var hudPanel: LinearLayout
     private lateinit var statsToggleButton: TextView
@@ -97,6 +105,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     val videoDecoder = HardwareVideoDecoder()
     val audioPlayer = LowLatencyAudioPlayer()
 
+    var sessionController: StreamSessionController? = null
+        private set
+
     var sessionCallbacks: StreamSessionCallbacks? = null
 
     private var hudVisible = false
@@ -104,6 +115,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var streamWidth = 1920
     private var streamHeight = 1080
     private var externalStatsOverride: StreamOverlayStats? = null
+    private var disconnectedByUser = false
 
     private val statsRefreshRunnable = object : Runnable {
         override fun run() {
@@ -127,6 +139,30 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         setContentView(rootLayout)
         applySafeInsetsToHudControls()
         enableImmersiveFullscreen()
+
+        if (sessionCallbacks == null) {
+            val controller = StreamSessionController(
+                context = applicationContext,
+                args = launchArgs,
+                videoDecoder = videoDecoder,
+                audioPlayer = audioPlayer,
+                onStatusChanged = { status ->
+                    runOnUiThread { renderSessionStatus(status) }
+                },
+                onStatsUpdated = { stats ->
+                    updateStreamStats(stats)
+                },
+                onViewportChanged = { width, height ->
+                    updateStreamDimensions(width, height)
+                },
+            )
+            sessionController = controller
+            sessionCallbacks = controller.asCallbacks()
+        }
+
+        if (launchArgs.showLatencyStats) {
+            toggleStats(true)
+        }
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -160,6 +196,10 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(statsRefreshRunnable)
+        if (!disconnectedByUser) {
+            sessionController?.close()
+        }
+        sessionController = null
         videoDecoder.stop()
         audioPlayer.stop()
         super.onDestroy()
@@ -228,13 +268,54 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     /**
-     * Permite que a camada de rede atualize FPS/latência/bitrate exibidos no overlay de estatísticas.
+     * Permite que a camada de rede atualize FPS/latência/bitrate/RTT exibidos no overlay de estatísticas.
      */
     fun updateStreamStats(stats: StreamOverlayStats) {
         externalStatsOverride = stats
         if (statsVisible) {
             runOnUiThread { renderStatsText() }
         }
+    }
+
+    private fun renderSessionStatus(status: StreamSessionStatus) {
+        if (isDestroyed || !::statusPill.isInitialized) return
+        when (status) {
+            StreamSessionStatus.Idle,
+            StreamSessionStatus.Stopped,
+            is StreamSessionStatus.Streaming,
+            -> {
+                statusPill.visibility = View.GONE
+            }
+
+            StreamSessionStatus.ConnectingControl -> {
+                showStatusPill("Conectando via TLS 1.3...", "#557C8CFF")
+            }
+
+            StreamSessionStatus.Negotiating -> {
+                showStatusPill("Negociando sessão e chave AEAD...", "#5539D2B4")
+            }
+
+            is StreamSessionStatus.ReconnectingGraceHold -> {
+                showStatusPill(
+                    "Reconectando (GraceHold ${status.attempt}/${status.maxAttempts})...",
+                    "#88F59E0B",
+                )
+            }
+
+            is StreamSessionStatus.Failed -> {
+                showStatusPill(status.message, "#88FF6B81")
+            }
+        }
+    }
+
+    private fun showStatusPill(message: String, strokeColorHex: String) {
+        statusPill.text = message
+        statusPill.background = createRoundedDrawable(
+            fillColor = Color.parseColor("#D90D1422"),
+            strokeColor = Color.parseColor(strokeColorHex),
+            radiusDp = 12,
+        )
+        statusPill.visibility = View.VISIBLE
     }
 
     private fun configureWindowMode() {
@@ -301,6 +382,31 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                 true
             }
         }
+
+        statusPill = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#EAF0FA"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            maxWidth = dp(420)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = createRoundedDrawable(
+                fillColor = Color.parseColor("#D90D1422"),
+                strokeColor = Color.parseColor("#557C8CFF"),
+                radiusDp = 12,
+            )
+        }
+        rootLayout.addView(
+            statusPill,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                setMargins(dp(16), dp(14), dp(16), dp(12))
+            },
+        )
 
         statsBadge = TextView(this).apply {
             visibility = View.GONE
@@ -522,6 +628,10 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                 lp.topMargin = safeTop + dp(4)
                 statsBadge.layoutParams = lp
             }
+            (statusPill.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                lp.topMargin = safeTop + dp(4)
+                statusPill.layoutParams = lp
+            }
             hudPanel.setPadding(
                 safeLeft + dp(12),
                 safeTop + dp(12),
@@ -611,6 +721,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         val codec = ext?.codec ?: if (decoder.isRunning) decoder.codec else launchArgs.codec
         val lowLatency = ext?.lowLatencyEnabled ?: decoder.lowLatencyEnabled
         val rttMs = ext?.rttMs
+        val statusNote = ext?.statusNote
 
         val bitrateMbps = bitrateKbps / 1000f
         val bitrateSuffix = if (isMeasuredBitrate) "" else " alvo"
@@ -630,14 +741,17 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (rttMs != null) {
                 append(String.format(Locale.US, " | RTT %.0f ms", rttMs))
             }
+            if (!statusNote.isNullOrBlank()) {
+                append(" | ")
+                append(statusNote)
+            }
         }
     }
 
     private fun disconnectAndFinish(shutdownVm: Boolean) {
         hudVisible = false
+        disconnectedByUser = true
         sessionCallbacks?.onDisconnectRequested(shutdownVm = shutdownVm)
-        videoDecoder.stop()
-        audioPlayer.stop()
         finish()
     }
 
@@ -740,6 +854,11 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         const val EXTRA_BITRATE_KBPS = "extra_bitrate_kbps"
         const val EXTRA_CODEC = "extra_codec"
         const val EXTRA_MUTE_HOST_SPEAKERS = "extra_mute_host_speakers"
+        const val EXTRA_CERT_FINGERPRINT = "extra_cert_fingerprint"
+        const val EXTRA_TAILSCALE_ADDRESS = "extra_tailscale_address"
+        const val EXTRA_LAUNCH_PACKAGE = "extra_launch_package"
+        const val EXTRA_TARGET_DPI = "extra_target_dpi"
+        const val EXTRA_SHOW_LATENCY_STATS = "extra_show_latency_stats"
 
         fun createIntent(context: Context, args: StreamLaunchArgs): Intent =
             Intent(context, StreamActivity::class.java).apply {
@@ -753,6 +872,17 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                 putExtra(EXTRA_BITRATE_KBPS, args.bitrateKbps)
                 putExtra(EXTRA_CODEC, args.codec.name)
                 putExtra(EXTRA_MUTE_HOST_SPEAKERS, args.muteHostSpeakers)
+                putExtra(EXTRA_CERT_FINGERPRINT, args.certFingerprintSha256)
+                if (!args.tailscaleAddress.isNullOrBlank()) {
+                    putExtra(EXTRA_TAILSCALE_ADDRESS, args.tailscaleAddress)
+                }
+                if (!args.launchPackage.isNullOrBlank()) {
+                    putExtra(EXTRA_LAUNCH_PACKAGE, args.launchPackage)
+                }
+                if (args.targetDpi > 0) {
+                    putExtra(EXTRA_TARGET_DPI, args.targetDpi)
+                }
+                putExtra(EXTRA_SHOW_LATENCY_STATS, args.showLatencyStats)
             }
 
         private fun parseArgs(intent: Intent?): StreamLaunchArgs {
@@ -779,6 +909,11 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                 bitrateKbps = intent?.getIntExtra(EXTRA_BITRATE_KBPS, 20_000) ?: 20_000,
                 codec = codec,
                 muteHostSpeakers = intent?.getBooleanExtra(EXTRA_MUTE_HOST_SPEAKERS, true) ?: true,
+                certFingerprintSha256 = intent?.getStringExtra(EXTRA_CERT_FINGERPRINT).orEmpty(),
+                tailscaleAddress = intent?.getStringExtra(EXTRA_TAILSCALE_ADDRESS),
+                launchPackage = intent?.getStringExtra(EXTRA_LAUNCH_PACKAGE),
+                targetDpi = intent?.getIntExtra(EXTRA_TARGET_DPI, 0) ?: 0,
+                showLatencyStats = intent?.getBooleanExtra(EXTRA_SHOW_LATENCY_STATS, false) ?: false,
             )
         }
     }
