@@ -471,6 +471,8 @@ pub enum HostControlMessage {
         actual_width: u16,
         actual_height: u16,
         codec: VideoCodecId,
+        #[serde(default)]
+        udp_key_hex: String,
     },
     ViewportChanged {
         width: u16,
@@ -603,5 +605,35 @@ mod tests {
         let orphaned =
             TouchBatchPacket::find_orphaned_pointers(0b0000_0111, decoded.active_pointers_bitmask);
         assert_eq!(orphaned, vec![1]);
+    }
+
+    #[test]
+    fn session_ready_udp_key_hex_roundtrip_and_default_compat() {
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let msg = HostControlMessage::SessionReady {
+            session_id: 42,
+            udp_port: 47998,
+            actual_width: 2340,
+            actual_height: 1080,
+            codec: VideoCodecId::Hevc,
+            udp_key_hex: key_hex.to_string(),
+        };
+        let frame = encode_control_frame(&msg).expect("encode SessionReady");
+        let decoded: HostControlMessage =
+            decode_control_frame(&frame).expect("decode SessionReady");
+        assert_eq!(decoded, msg);
+
+        // Compatibilidade retroativa: JSON sem `udp_key_hex` deve desserializar como "".
+        let legacy_json = r#"{"type":"session_ready","session_id":7,"udp_port":47998,"actual_width":1920,"actual_height":1080,"codec":"h264"}"#;
+        let legacy: HostControlMessage =
+            serde_json::from_str(legacy_json).expect("decode legacy SessionReady");
+        assert!(matches!(
+            legacy,
+            HostControlMessage::SessionReady {
+                session_id: 7,
+                udp_key_hex,
+                ..
+            } if udp_key_hex.is_empty()
+        ));
     }
 }
