@@ -128,10 +128,17 @@ impl Drop for OwnedProcessSnapshot {
     }
 }
 
+/// Safety: both the awaiting capture thread and the WASAPI activation callback operate in the
+/// process MTA (`COINIT_MULTITHREADED`), and ownership of `IAudioClient` is transferred once
+/// across the completion event before any capture methods are called.
+struct SendAudioClient(IAudioClient);
+
+unsafe impl Send for SendAudioClient {}
+
 #[windows_core::implement(IActivateAudioInterfaceCompletionHandler)]
 struct ActivationCompletionHandler {
     event: SharedEventHandle,
-    result: Arc<Mutex<Option<windows_core::Result<IAudioClient>>>>,
+    result: Arc<Mutex<Option<windows_core::Result<SendAudioClient>>>>,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationCompletionHandler_Impl {
@@ -139,7 +146,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationCompletionHandl
         &self,
         activateoperation: windows_core::Ref<IActivateAudioInterfaceAsyncOperation>,
     ) -> windows_core::Result<()> {
-        let client_res = (|| -> windows_core::Result<IAudioClient> {
+        let client_res = (|| -> windows_core::Result<SendAudioClient> {
             let op = activateoperation.ok()?;
             let mut hr = S_OK;
             let mut activated = None;
@@ -148,7 +155,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationCompletionHandl
             let unknown = activated.ok_or_else(|| {
                 windows_core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
             })?;
-            unknown.cast::<IAudioClient>()
+            unknown.cast::<IAudioClient>().map(SendAudioClient)
         })();
 
         if let Ok(mut slot) = self.result.lock() {
@@ -191,7 +198,7 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient, Aud
     });
 
     let event = OwnedEventHandle::create_auto_reset()?;
-    let result_slot: Arc<Mutex<Option<windows_core::Result<IAudioClient>>>> =
+    let result_slot: Arc<Mutex<Option<windows_core::Result<SendAudioClient>>>> =
         Arc::new(Mutex::new(None));
     let handler: IActivateAudioInterfaceCompletionHandler = ActivationCompletionHandler {
         event: event.as_shared(),
@@ -234,7 +241,7 @@ fn activate_process_loopback_client(target_pid: u32) -> Result<IAudioClient, Aud
             ))
         })?;
 
-    Ok(client)
+    Ok(client.0)
 }
 
 /// Collects `root_pid` and all descendant PIDs so subprocess audio inside MuMu 12 is muted too.
@@ -664,8 +671,10 @@ fn run_wasapi_loopback_thread(
                 scratch_pcm.clear();
                 scratch_pcm.extend(
                     byte_slice
-                        .chunks_exact(2)
-                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&pair| i16::from_le_bytes(pair)),
                 );
                 chunker.push_samples(&scratch_pcm)
             };
