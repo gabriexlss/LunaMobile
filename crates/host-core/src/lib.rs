@@ -5,15 +5,21 @@
 
 pub mod control_server;
 pub mod discovery;
+pub mod emulator;
 pub mod security;
+pub mod session_runtime;
 pub mod udp_media;
 
 use discovery::{discover_local_network_addresses, LocalNetworkAddresses};
-use luna_capture_video::GpuVendorBackend;
+use emulator::{create_default_emulator_controller, SimulatedEmulatorController};
+use luna_capture_video::detect_preferred_backend;
 use luna_env_checker::{
     DependencyId, DependencyStatusItem, PreflightProvider, PreflightReport, SystemPreflightProvider,
 };
-use luna_mumu_controller::VmHardwareProfile;
+use luna_mumu_controller::{
+    isolate_window_on_virtual_display, EmulatorController, InstalledAndroidApp,
+    MuMuRawInstanceInfo, VirtualDisplayPlacement, VmHardwareProfile,
+};
 use luna_protocol::{ClientCapabilities, VmRuntimeState};
 use rand::rngs::OsRng;
 use rand::Rng;
@@ -23,7 +29,7 @@ use security::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const DEFAULT_CONTROL_PORT: u16 = 47984;
@@ -36,12 +42,20 @@ pub enum HostCoreError {
     MandatoryDependenciesMissing,
     #[error("erro de verificação de ambiente: {0}")]
     EnvCheck(#[from] luna_env_checker::EnvCheckError),
+    #[error("erro no controlador do emulador Android: {0}")]
+    Emulator(#[from] luna_mumu_controller::EmulatorError),
     #[error("erro de segurança/identidade: {0}")]
     Security(String),
     #[error("erro de I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("erro interno de estado: {0}")]
     InternalState(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoStopAction {
+    StoppedForMemoryPressure { host_ram_pct: u8 },
+    StoppedAfterDisconnectTimeout { elapsed_secs: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,52 +92,113 @@ struct MutableHostState {
     auto_stop_mins: u16,
     mute_host_audio: bool,
     active_client: Option<String>,
+    active_vm_info: Option<MuMuRawInstanceInfo>,
+    disconnected_at: Option<Instant>,
     trust_store: TrustStore,
     active_pairing: Option<ActivePairingChallenge>,
 }
 
 pub struct LunaHostOrchestrator {
     preflight: Box<dyn PreflightProvider>,
+    emulator: Box<dyn EmulatorController>,
+    using_real_emulator: bool,
+    gpu_encoder_label: String,
     host_identity: HostIdentity,
     state: Mutex<MutableHostState>,
 }
 
 impl Default for LunaHostOrchestrator {
     fn default() -> Self {
-        Self::new(Box::new(SystemPreflightProvider::new()))
+        let (emulator, using_real) = create_default_emulator_controller();
+        Self::build(
+            Box::new(SystemPreflightProvider::new()),
+            emulator,
+            using_real,
+            HostIdentity::generate("LunaMobile-Host")
+                .expect("ECDSA P-256 host identity generation should succeed"),
+            TrustStore::in_memory(),
+        )
     }
 }
 
 impl LunaHostOrchestrator {
     pub fn new(preflight: Box<dyn PreflightProvider>) -> Self {
-        let host_identity = HostIdentity::generate("LunaMobile-Host")
-            .expect("ECDSA P-256 host identity generation should succeed");
-        Self {
+        Self::build(
             preflight,
-            host_identity,
-            state: Mutex::new(MutableHostState {
-                vm_state: VmRuntimeState::Stopped,
-                profile: VmHardwareProfile::default(),
-                auto_stop_mins: 10,
-                mute_host_audio: true,
-                active_client: None,
-                trust_store: TrustStore::in_memory(),
-                active_pairing: None,
-            }),
-        }
+            Box::new(SimulatedEmulatorController::new()),
+            false,
+            HostIdentity::generate("LunaMobile-Host")
+                .expect("ECDSA P-256 host identity generation should succeed"),
+            TrustStore::in_memory(),
+        )
     }
 
-    /// Cria o orquestrador carregando/persistindo certificado do host e trust store em disco.
+    pub fn with_emulator(
+        preflight: Box<dyn PreflightProvider>,
+        emulator: Box<dyn EmulatorController>,
+        using_real_emulator: bool,
+    ) -> Self {
+        Self::build(
+            preflight,
+            emulator,
+            using_real_emulator,
+            HostIdentity::generate("LunaMobile-Host")
+                .expect("ECDSA P-256 host identity generation should succeed"),
+            TrustStore::in_memory(),
+        )
+    }
+
+    /// Cria o orquestrador carregando/persistindo certificado do host e trust store em disco,
+    /// conectando automaticamente ao `MuMuCliController` quando `MuMuManager.exe` estiver presente.
     pub fn with_storage(
         preflight: Box<dyn PreflightProvider>,
         identity_dir: &Path,
         trust_store_path: &Path,
         common_name: &str,
     ) -> Result<Self, HostCoreError> {
+        let (emulator, using_real) = create_default_emulator_controller();
+        Self::with_storage_and_emulator(
+            preflight,
+            emulator,
+            using_real,
+            identity_dir,
+            trust_store_path,
+            common_name,
+        )
+    }
+
+    pub fn with_storage_and_emulator(
+        preflight: Box<dyn PreflightProvider>,
+        emulator: Box<dyn EmulatorController>,
+        using_real_emulator: bool,
+        identity_dir: &Path,
+        trust_store_path: &Path,
+        common_name: &str,
+    ) -> Result<Self, HostCoreError> {
         let host_identity = HostIdentity::load_or_generate(identity_dir, common_name)?;
         let trust_store = TrustStore::load_or_create(trust_store_path)?;
-        Ok(Self {
+        Ok(Self::build(
             preflight,
+            emulator,
+            using_real_emulator,
+            host_identity,
+            trust_store,
+        ))
+    }
+
+    fn build(
+        preflight: Box<dyn PreflightProvider>,
+        emulator: Box<dyn EmulatorController>,
+        using_real_emulator: bool,
+        host_identity: HostIdentity,
+        trust_store: TrustStore,
+    ) -> Self {
+        let gpu_encoder_label = detect_preferred_backend().display_label().to_string();
+        Self {
+            preflight,
+            emulator,
+            using_real_emulator,
+            gpu_encoder_label,
             host_identity,
             state: Mutex::new(MutableHostState {
                 vm_state: VmRuntimeState::Stopped,
@@ -131,10 +206,12 @@ impl LunaHostOrchestrator {
                 auto_stop_mins: 10,
                 mute_host_audio: true,
                 active_client: None,
+                active_vm_info: None,
+                disconnected_at: None,
                 trust_store,
                 active_pairing: None,
             }),
-        })
+        }
     }
 
     pub fn host_identity(&self) -> &HostIdentity {
@@ -143,6 +220,15 @@ impl LunaHostOrchestrator {
 
     pub fn host_cert_fingerprint_sha256(&self) -> &str {
         &self.host_identity.fingerprint_sha256
+    }
+
+    pub fn using_real_emulator(&self) -> bool {
+        self.using_real_emulator
+    }
+
+    pub fn active_vm_info(&self) -> Option<MuMuRawInstanceInfo> {
+        let st = self.state.lock().expect("host mutex poisoned");
+        st.active_vm_info.clone()
     }
 
     pub fn discover_network_addresses(&self) -> LocalNetworkAddresses {
@@ -164,7 +250,7 @@ impl LunaHostOrchestrator {
         let st = self.state.lock().expect("host mutex poisoned");
         HostDashboardSnapshot {
             vm_state: st.vm_state,
-            gpu_encoder: GpuVendorBackend::NvidiaNvenc.display_label().to_string(),
+            gpu_encoder: self.gpu_encoder_label.clone(),
             control_port: DEFAULT_CONTROL_PORT,
             media_udp_port: DEFAULT_MEDIA_UDP_PORT,
             active_client: st.active_client.clone(),
@@ -181,6 +267,9 @@ impl LunaHostOrchestrator {
         auto_stop_mins: u16,
         mute_host_audio: bool,
     ) -> HostDashboardSnapshot {
+        if let Err(err) = self.emulator.apply_profile(&profile) {
+            tracing::warn!(?err, "falha ao aplicar perfil imediatamente no emulador");
+        }
         {
             let mut st = self.state.lock().expect("host mutex poisoned");
             st.profile = profile;
@@ -190,29 +279,96 @@ impl LunaHostOrchestrator {
         self.snapshot()
     }
 
+    pub fn apply_profile(&self, profile: &VmHardwareProfile) -> Result<(), HostCoreError> {
+        self.emulator.apply_profile(profile)?;
+        let mut st = self.state.lock().expect("host mutex poisoned");
+        st.profile = profile.clone();
+        Ok(())
+    }
+
     /// Adapta dinamicamente a resolução/DPI/FPS da máquina Android para qualquer aparelho Android conectado.
     pub fn adapt_profile_to_client(&self, caps: &ClientCapabilities) -> VmHardwareProfile {
-        let mut st = self.state.lock().expect("host mutex poisoned");
-        st.profile.width = caps.viewport_width;
-        st.profile.height = caps.viewport_height;
-        st.profile.dpi = caps.density_dpi;
-        st.profile.max_fps = caps.max_refresh_hz.clamp(30, 144) as u8;
-        st.profile.clone()
+        let profile = {
+            let mut st = self.state.lock().expect("host mutex poisoned");
+            st.profile.width = caps.viewport_width;
+            st.profile.height = caps.viewport_height;
+            st.profile.dpi = caps.density_dpi;
+            st.profile.max_fps = caps.max_refresh_hz.clamp(30, 144) as u8;
+            st.profile.clone()
+        };
+        if let Err(err) = self.emulator.apply_profile(&profile) {
+            tracing::debug!(
+                ?err,
+                "não foi possível reaplicar perfil adaptado em runtime"
+            );
+        }
+        profile
     }
 
     pub fn start_vm(&self) -> Result<HostDashboardSnapshot, HostCoreError> {
-        let mut st = self.state.lock().expect("host mutex poisoned");
-        st.vm_state = VmRuntimeState::RunningVirtualDisplay;
-        drop(st);
+        let profile = {
+            let st = self.state.lock().expect("host mutex poisoned");
+            st.profile.clone()
+        };
+        self.emulator.apply_profile(&profile)?;
+        let info = self.emulator.start_silent(profile.vm_index, None)?;
+
+        if let Some(main_hwnd) = info.main_hwnd() {
+            let placement =
+                VirtualDisplayPlacement::diagonal_top_left(profile.width, profile.height);
+            if let Err(err) = isolate_window_on_virtual_display(main_hwnd, placement) {
+                tracing::debug!(
+                    ?err,
+                    main_hwnd,
+                    "isolamento da janela no monitor virtual IddCx ignorado neste ambiente"
+                );
+            }
+        }
+
+        {
+            let mut st = self.state.lock().expect("host mutex poisoned");
+            st.vm_state = VmRuntimeState::RunningVirtualDisplay;
+            st.active_vm_info = Some(info);
+            st.disconnected_at = None;
+        }
         Ok(self.snapshot())
     }
 
     pub fn stop_vm(&self) -> Result<HostDashboardSnapshot, HostCoreError> {
-        let mut st = self.state.lock().expect("host mutex poisoned");
-        st.vm_state = VmRuntimeState::Stopped;
-        st.active_client = None;
-        drop(st);
+        let vm_index = {
+            let st = self.state.lock().expect("host mutex poisoned");
+            st.profile.vm_index
+        };
+        self.emulator.stop_instance(vm_index)?;
+        {
+            let mut st = self.state.lock().expect("host mutex poisoned");
+            st.vm_state = VmRuntimeState::Stopped;
+            st.active_client = None;
+            st.active_vm_info = None;
+            st.disconnected_at = None;
+        }
         Ok(self.snapshot())
+    }
+
+    pub fn restart_vm(&self) -> Result<HostDashboardSnapshot, HostCoreError> {
+        self.stop_vm()?;
+        self.start_vm()
+    }
+
+    pub fn list_installed_apps(&self) -> Result<Vec<InstalledAndroidApp>, HostCoreError> {
+        let vm_index = {
+            let st = self.state.lock().expect("host mutex poisoned");
+            st.profile.vm_index
+        };
+        Ok(self.emulator.list_installed_apps(vm_index)?)
+    }
+
+    pub fn install_apk(&self, apk_path: &str) -> Result<(), HostCoreError> {
+        let vm_index = {
+            let st = self.state.lock().expect("host mutex poisoned");
+            st.profile.vm_index
+        };
+        Ok(self.emulator.install_apk(vm_index, apk_path)?)
     }
 
     /// Gera um PIN CSPRNG de 6 dígitos com expiração real de 120s e payload JSON de QR Code.
@@ -293,9 +449,22 @@ impl LunaHostOrchestrator {
             let mut st = self.state.lock().expect("host mutex poisoned");
             st.vm_state = VmRuntimeState::Streaming;
             st.active_client = Some(client_name);
+            st.disconnected_at = None;
             st.profile.width = width;
             st.profile.height = height;
             st.profile.max_fps = fps.clamp(30, 144);
+        }
+        self.snapshot()
+    }
+
+    pub fn mark_session_grace_hold(&self) -> HostDashboardSnapshot {
+        {
+            let mut st = self.state.lock().expect("host mutex poisoned");
+            st.active_client = None;
+            if st.vm_state != VmRuntimeState::Stopped {
+                st.vm_state = VmRuntimeState::GraceHold;
+                st.disconnected_at = Some(Instant::now());
+            }
         }
         self.snapshot()
     }
@@ -304,13 +473,50 @@ impl LunaHostOrchestrator {
         {
             let mut st = self.state.lock().expect("host mutex poisoned");
             st.active_client = None;
+            st.disconnected_at = None;
             st.vm_state = if shutdown_vm {
+                st.active_vm_info = None;
                 VmRuntimeState::Stopped
             } else {
                 VmRuntimeState::RunningVirtualDisplay
             };
         }
         self.snapshot()
+    }
+
+    /// Avalia política periódica de proteção de RAM (16 GB) e timer de Auto-Stop em `GraceHold`.
+    pub fn evaluate_host_health_tick(
+        &self,
+        host_ram_pct: u8,
+        now: Instant,
+    ) -> Option<AutoStopAction> {
+        let action = {
+            let st = self.state.lock().expect("host mutex poisoned");
+            if Self::should_auto_hibernate_for_memory(st.vm_state, host_ram_pct) {
+                Some(AutoStopAction::StoppedForMemoryPressure { host_ram_pct })
+            } else if st.vm_state == VmRuntimeState::GraceHold && st.auto_stop_mins > 0 {
+                st.disconnected_at.and_then(|since| {
+                    let threshold = Duration::from_secs(st.auto_stop_mins as u64 * 60);
+                    let elapsed = now.saturating_duration_since(since);
+                    (elapsed >= threshold).then_some(
+                        AutoStopAction::StoppedAfterDisconnectTimeout {
+                            elapsed_secs: elapsed.as_secs(),
+                        },
+                    )
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(act) = action {
+            if let Err(err) = self.stop_vm() {
+                tracing::warn!(?err, ?act, "falha ao desligar VM no watchdog");
+                return None;
+            }
+            return Some(act);
+        }
+        None
     }
 
     /// Avalia política de proteção dos 16 GB de RAM do host Windows.
@@ -357,6 +563,29 @@ mod tests {
             VmRuntimeState::Streaming,
             90
         ));
+    }
+
+    #[test]
+    fn watchdog_stops_vm_on_grace_hold_timeout_and_ram_pressure() {
+        let orch = LunaHostOrchestrator::default();
+        orch.update_vm_profile(VmHardwareProfile::default(), 1, true);
+        orch.start_vm().unwrap();
+        orch.mark_session_grace_hold();
+
+        let future = Instant::now() + Duration::from_secs(61);
+        assert_eq!(
+            orch.evaluate_host_health_tick(45, future),
+            Some(AutoStopAction::StoppedAfterDisconnectTimeout { elapsed_secs: 61 })
+        );
+        assert_eq!(orch.snapshot().vm_state, VmRuntimeState::Stopped);
+
+        orch.start_vm().unwrap();
+        orch.mark_session_grace_hold();
+        assert_eq!(
+            orch.evaluate_host_health_tick(92, Instant::now()),
+            Some(AutoStopAction::StoppedForMemoryPressure { host_ram_pct: 92 })
+        );
+        assert_eq!(orch.snapshot().vm_state, VmRuntimeState::Stopped);
     }
 
     #[test]

@@ -7,7 +7,13 @@
 pub mod network;
 pub mod persistence;
 
-use luna_env_checker::{DependencyId, DependencyStatusItem, PreflightProvider, PreflightReport};
+use luna_env_checker::{
+    DependencyId, DependencyStatusItem, PreflightProvider, PreflightReport, SystemPreflightProvider,
+};
+use luna_host_core::control_server::ControlServerConfig;
+use luna_host_core::session_runtime::{
+    spawn_host_runtime, HostRuntimeHandle, SessionRuntimeConfig,
+};
 use luna_host_core::{
     HostDashboardSnapshot, LunaHostOrchestrator, PairedDeviceRecord, PairingChallenge,
 };
@@ -15,8 +21,9 @@ use luna_mumu_controller::{InstalledAndroidApp, VmHardwareProfile};
 use network::{detect_local_network_addresses, NetworkAddresses};
 use persistence::{default_state_file_path, load_state, save_state_atomic, PersistedDesktopState};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const MIN_CPU_CORES: u8 = 1;
 pub const MAX_CPU_CORES: u8 = 32;
@@ -27,6 +34,7 @@ pub const MIN_DISPLAY_HEIGHT: u16 = 240;
 pub const MIN_DISPLAY_DPI: u16 = 120;
 pub const MIN_TARGET_FPS: u8 = 30;
 pub const MAX_TARGET_FPS: u8 = 144;
+pub const TRUST_STORE_FILE_NAME: &str = "trusted_devices.json";
 
 /// Payload tipado enviado pela aba "Configurações da Máquina" para atualizar o perfil da VM.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,20 +88,22 @@ struct DesktopExtraState {
 
 /// Estado compartilhado entre todos os comandos da UI Desktop.
 pub struct DesktopAppState {
-    orchestrator: LunaHostOrchestrator,
+    orchestrator: Arc<LunaHostOrchestrator>,
     extra: Mutex<DesktopExtraState>,
     state_path: Option<PathBuf>,
+    runtime_handle: Mutex<Option<HostRuntimeHandle>>,
 }
 
 impl Default for DesktopAppState {
     fn default() -> Self {
         Self {
-            orchestrator: LunaHostOrchestrator::default(),
+            orchestrator: Arc::new(LunaHostOrchestrator::default()),
             extra: Mutex::new(DesktopExtraState {
                 paired_devices: Vec::new(),
                 installed_apps: Vec::new(),
             }),
             state_path: None,
+            runtime_handle: Mutex::new(None),
         }
     }
 }
@@ -101,12 +111,13 @@ impl Default for DesktopAppState {
 impl DesktopAppState {
     pub fn new(orchestrator: LunaHostOrchestrator) -> Self {
         Self {
-            orchestrator,
+            orchestrator: Arc::new(orchestrator),
             extra: Mutex::new(DesktopExtraState {
                 paired_devices: Vec::new(),
                 installed_apps: Vec::new(),
             }),
             state_path: None,
+            runtime_handle: Mutex::new(None),
         }
     }
 
@@ -123,22 +134,37 @@ impl DesktopAppState {
         })
     }
 
-    /// Abre (ou cria na primeira gravação) o estado persistido em `path`.
+    /// Abre (ou cria na primeira gravação) o estado persistido em `path`,
+    /// reutilizando o mesmo diretório para a identidade ECDSA P-256 (`host_cert.pem` / `host_key.pem`)
+    /// e o `trusted_devices.json`.
     pub fn open_at_path(path: PathBuf) -> Result<Self, String> {
         let persisted = load_state(&path)?;
-        let orchestrator = LunaHostOrchestrator::default();
+        let data_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let trust_path = data_dir.join(TRUST_STORE_FILE_NAME);
+        let orchestrator = LunaHostOrchestrator::with_storage(
+            Box::new(SystemPreflightProvider::new()),
+            data_dir,
+            &trust_path,
+            "LunaMobile-Host",
+        )
+        .map_err(|err| format!("falha ao inicializar identidade TLS/trust store: {err}"))?;
+
         orchestrator.update_vm_profile(
             persisted.profile,
             persisted.auto_stop_after_disconnect_mins,
             persisted.mute_host_audio_on_stream,
         );
         Ok(Self {
-            orchestrator,
+            orchestrator: Arc::new(orchestrator),
             extra: Mutex::new(DesktopExtraState {
                 paired_devices: persisted.paired_devices,
                 installed_apps: persisted.installed_apps,
             }),
             state_path: Some(path),
+            runtime_handle: Mutex::new(None),
         })
     }
 
@@ -146,8 +172,58 @@ impl DesktopAppState {
         &self.orchestrator
     }
 
+    pub fn orchestrator_arc(&self) -> Arc<LunaHostOrchestrator> {
+        Arc::clone(&self.orchestrator)
+    }
+
     pub fn state_path(&self) -> Option<&Path> {
         self.state_path.as_deref()
+    }
+
+    /// Sobe o `ControlServer` TLS 1.3 e o `StreamingSessionRuntime` em background.
+    pub async fn start_host_server(
+        &self,
+        control_bind_addr: SocketAddr,
+        media_bind_addr: SocketAddr,
+    ) -> Result<SocketAddr, String> {
+        let cfg = SessionRuntimeConfig {
+            control_config: ControlServerConfig {
+                bind_addr: control_bind_addr,
+                media_udp_port: media_bind_addr.port(),
+                host_name: "LunaMobile-Host".into(),
+                installed_packages: list_android_apps(self)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| a.package_name)
+                    .collect(),
+                require_pairing: true,
+            },
+            media_bind_addr,
+            use_simulated_media: !self.orchestrator.using_real_emulator(),
+            ..SessionRuntimeConfig::default()
+        };
+
+        let handle = spawn_host_runtime(self.orchestrator.clone(), cfg, None)
+            .await
+            .map_err(|err| format!("falha ao iniciar ControlServer TLS 1.3: {err}"))?;
+        let bound_addr = handle.control_addr();
+        *self
+            .runtime_handle
+            .lock()
+            .expect("runtime handle mutex poisoned") = Some(handle);
+        Ok(bound_addr)
+    }
+
+    /// Encerra de forma limpa o `ControlServer` e qualquer sessão de streaming ativa.
+    pub async fn shutdown_host_server(&self) {
+        let handle = self
+            .runtime_handle
+            .lock()
+            .expect("runtime handle mutex poisoned")
+            .take();
+        if let Some(h) = handle {
+            h.shutdown().await;
+        }
     }
 
     fn build_snapshot(&self) -> HostDashboardSnapshot {
@@ -285,15 +361,11 @@ pub fn stop_android_vm(state: &DesktopAppState) -> Result<HostDashboardSnapshot,
     Ok(state.build_snapshot())
 }
 
-/// Reinicia a máquina Android de forma controlada (stop -> start).
+/// Reinicia a máquina Android de forma controlada via `LunaHostOrchestrator`.
 pub fn restart_android_vm(state: &DesktopAppState) -> Result<HostDashboardSnapshot, String> {
     state
         .orchestrator
-        .stop_vm()
-        .map_err(|err| err.to_string())?;
-    state
-        .orchestrator
-        .start_vm()
+        .restart_vm()
         .map_err(|err| err.to_string())?;
     Ok(state.build_snapshot())
 }
@@ -313,7 +385,7 @@ pub fn update_vm_settings(
     Ok(state.build_snapshot())
 }
 
-/// Gera um novo PIN de 6 dígitos e payload JSON de QR Code para pareamento TOFU.
+/// Gera um novo PIN CSPRNG de 6 dígitos e payload JSON de QR Code com fingerprint SHA-256 real.
 pub fn generate_pairing_pin(
     state: &DesktopAppState,
     lan_ip: String,
@@ -332,15 +404,18 @@ pub fn generate_pairing_pin(
         .generate_pairing_challenge(trimmed_lan, normalized_ts))
 }
 
-/// Lista os pacotes Android registrados no estado do host.
+/// Lista os pacotes Android instalados via `LunaHostOrchestrator` (`MuMuManager.exe` / estado persistido).
 pub fn list_android_apps(state: &DesktopAppState) -> Result<Vec<InstalledAndroidApp>, String> {
+    let live_apps = state.orchestrator.list_installed_apps().unwrap_or_default();
+    if !live_apps.is_empty() {
+        return Ok(live_apps);
+    }
     let extra = state.extra.lock().expect("desktop extra mutex poisoned");
     Ok(extra.installed_apps.clone())
 }
 
-/// Valida um arquivo `.apk` local, registra o pacote na lista gerenciada e persiste em disco.
-/// A invocação direta de `MuMuManager.exe control -v <idx> app install` será conectada após
-/// o merge de `crates/mumu-controller` na integração da Onda 1.
+/// Valida um arquivo `.apk` local, instala via `LunaHostOrchestrator` (`MuMuCliController` / fallback)
+/// e persiste o catálogo atualizado em disco.
 pub fn install_android_apk(
     state: &DesktopAppState,
     apk_path: String,
@@ -364,6 +439,11 @@ pub fn install_android_apk(
         return Err(format!("arquivo APK não encontrado em '{trimmed}'"));
     }
 
+    state
+        .orchestrator
+        .install_apk(trimmed)
+        .map_err(|err| err.to_string())?;
+
     let app = derive_app_from_apk_path(path)?;
     {
         let mut extra = state.extra.lock().expect("desktop extra mutex poisoned");
@@ -381,11 +461,11 @@ pub fn install_android_apk(
     Ok(app)
 }
 
-/// Wrappers IPC do Tauri v2 habilitados quando a feature `tauri-runtime` está ativa.
-#[cfg(feature = "tauri-runtime")]
+/// Wrappers IPC do Tauri v2 habilitados automaticamente no Windows ou com `--features tauri-runtime`.
+#[cfg(any(feature = "tauri-runtime", target_os = "windows"))]
 pub mod tauri_commands {
     use super::*;
-    use tauri::State;
+    use tauri::{Manager, State};
 
     #[tauri::command(rename_all = "snake_case")]
     pub fn get_dashboard_snapshot(
@@ -468,8 +548,22 @@ pub mod tauri_commands {
     }
 
     pub fn run_tauri_app() {
+        let initial_state = DesktopAppState::open_default();
+        let control_bind = SocketAddr::from(([0, 0, 0, 0], luna_host_core::DEFAULT_CONTROL_PORT));
+        let media_bind = SocketAddr::from(([0, 0, 0, 0], luna_host_core::DEFAULT_MEDIA_UDP_PORT));
+
         tauri::Builder::default()
-            .manage(DesktopAppState::open_default())
+            .manage(initial_state)
+            .setup(move |app| {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_handle.state::<DesktopAppState>();
+                    if let Err(err) = state.start_host_server(control_bind, media_bind).await {
+                        eprintln!("Erro ao iniciar ControlServer TLS 1.3 em {control_bind}: {err}");
+                    }
+                });
+                Ok(())
+            })
             .invoke_handler(tauri::generate_handler![
                 get_dashboard_snapshot,
                 get_network_addresses,
@@ -765,8 +859,45 @@ mod tests {
         assert_eq!(parsed["tailscale_ip"], "100.88.12.5");
         assert_eq!(parsed["port"], DEFAULT_CONTROL_PORT);
         assert_eq!(parsed["pin"], challenge.pin_code);
+        assert_eq!(
+            parsed["cert_fingerprint_sha256"],
+            state.orchestrator().host_cert_fingerprint_sha256()
+        );
 
         assert!(generate_pairing_pin(&state, "   ".into(), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn persists_host_identity_and_starts_background_control_server() {
+        let dir = make_temp_dir("host-runtime");
+        let state_file = dir.join("desktop-state.json");
+
+        let state1 = DesktopAppState::open_at_path(state_file.clone()).expect("open state");
+        let fp1 = state1
+            .orchestrator()
+            .host_cert_fingerprint_sha256()
+            .to_string();
+        assert_eq!(fp1.len(), 64);
+        assert!(dir.join("host_cert.pem").exists());
+        assert!(dir.join("host_key.pem").exists());
+
+        let addr = state1
+            .start_host_server(
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .await
+            .expect("start background control server");
+        assert!(addr.port() > 0);
+        state1.shutdown_host_server().await;
+
+        let state2 = DesktopAppState::open_at_path(state_file).expect("reload state");
+        assert_eq!(
+            state2.orchestrator().host_cert_fingerprint_sha256(),
+            fp1.as_str()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -11,8 +11,10 @@ use luna_protocol::{
     HostControlMessage, ProtocolError, StreamRequestConfig, VmRuntimeState,
 };
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -37,6 +39,31 @@ pub enum ControlServerError {
     Io(#[from] std::io::Error),
 }
 
+/// Parâmetros passados ao coordenador antes de responder `SessionReady`.
+#[derive(Debug, Clone)]
+pub struct StartSessionRequest {
+    pub session_id: u32,
+    pub udp_key: [u8; crate::udp_media::AEAD_KEY_BYTES],
+    pub config: StreamRequestConfig,
+    pub peer_addr: SocketAddr,
+}
+
+/// Gancho assíncrono opcional permitindo ao runtime iniciar/controlar mídia antes do `SessionReady`.
+pub trait SessionCoordinator: Send + Sync {
+    fn on_start_session(
+        &self,
+        req: StartSessionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<u16, String>> + Send + '_>>;
+
+    fn on_reconfigure_stream(&self, bitrate_kbps: u32, target_fps: u8);
+
+    fn on_request_keyframe(&self);
+
+    fn on_android_nav_key(&self, keycode: u16) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    fn on_stop_session(&self, shutdown_vm: bool) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
 /// Eventos emitidos pelo servidor de controle para os pipelines de mídia e controle ADB.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlEvent {
@@ -50,6 +77,7 @@ pub enum ControlEvent {
     SessionStarted {
         session_id: u32,
         udp_port: u16,
+        udp_key: [u8; crate::udp_media::AEAD_KEY_BYTES],
         config: StreamRequestConfig,
     },
     StreamReconfigured {
@@ -168,6 +196,16 @@ pub async fn spawn_control_server(
     orchestrator: Arc<LunaHostOrchestrator>,
     events_tx: Option<mpsc::Sender<ControlEvent>>,
 ) -> Result<ControlServerHandle, ControlServerError> {
+    spawn_control_server_with_coordinator(config, orchestrator, events_tx, None).await
+}
+
+/// Sobe o servidor TCP/TLS 1.3 acoplado a um [`SessionCoordinator`] opcional.
+pub async fn spawn_control_server_with_coordinator(
+    config: ControlServerConfig,
+    orchestrator: Arc<LunaHostOrchestrator>,
+    events_tx: Option<mpsc::Sender<ControlEvent>>,
+    coordinator: Option<Arc<dyn SessionCoordinator>>,
+) -> Result<ControlServerHandle, ControlServerError> {
     let tls_config = build_tls_server_config(orchestrator.host_identity())
         .map_err(|e| ControlServerError::Security(e.to_string()))?;
     let acceptor = TlsAcceptor::from(tls_config);
@@ -193,6 +231,7 @@ pub async fn spawn_control_server(
                             let orch = orchestrator.clone();
                             let cfg = config.clone();
                             let tx = events_tx.clone();
+                            let coord = coordinator.clone();
                             tokio::spawn(async move {
                                 if let Err(err) = handle_client_connection(
                                     tcp_stream,
@@ -201,6 +240,7 @@ pub async fn spawn_control_server(
                                     orch,
                                     cfg,
                                     tx,
+                                    coord,
                                 ).await {
                                     tracing::debug!(%peer_addr, ?err, "conexão de controle encerrada com erro");
                                 }
@@ -238,6 +278,7 @@ async fn handle_client_connection(
     orchestrator: Arc<LunaHostOrchestrator>,
     config: Arc<ControlServerConfig>,
     events_tx: Option<mpsc::Sender<ControlEvent>>,
+    coordinator: Option<Arc<dyn SessionCoordinator>>,
 ) -> Result<(), ControlServerError> {
     let mut tls_stream = acceptor.accept(tcp_stream).await?;
     let (_, server_conn) = tls_stream.get_ref();
@@ -256,15 +297,26 @@ async fn handle_client_connection(
     };
 
     while let Some(msg) = read_control_frame::<_, ClientControlMessage>(&mut tls_stream).await? {
-        if let Some(reply) =
-            process_client_message(msg, &mut ctx, &orchestrator, &config, &events_tx).await
+        if let Some(reply) = process_client_message(
+            msg,
+            &mut ctx,
+            &orchestrator,
+            &config,
+            &events_tx,
+            &coordinator,
+        )
+        .await
         {
             write_control_frame(&mut tls_stream, &reply).await?;
         }
     }
 
     if ctx.active_session_id.is_some() {
-        orchestrator.mark_session_stopped(false);
+        if let Some(coord) = &coordinator {
+            coord.on_stop_session(false).await;
+        } else {
+            orchestrator.mark_session_stopped(false);
+        }
         emit_event(
             &events_tx,
             ControlEvent::SessionStopped { shutdown_vm: false },
@@ -281,6 +333,7 @@ async fn process_client_message(
     orchestrator: &LunaHostOrchestrator,
     config: &ControlServerConfig,
     events_tx: &Option<mpsc::Sender<ControlEvent>>,
+    coordinator: &Option<Arc<dyn SessionCoordinator>>,
 ) -> Option<HostControlMessage> {
     match msg {
         ClientControlMessage::Ping { client_ts_us } => Some(HostControlMessage::Pong {
@@ -336,7 +389,8 @@ async fn process_client_message(
                         .into(),
                 });
             }
-            handle_authenticated_message(other, ctx, orchestrator, config, events_tx).await
+            handle_authenticated_message(other, ctx, orchestrator, config, events_tx, coordinator)
+                .await
         }
     }
 }
@@ -347,6 +401,7 @@ async fn handle_authenticated_message(
     orchestrator: &LunaHostOrchestrator,
     config: &ControlServerConfig,
     events_tx: &Option<mpsc::Sender<ControlEvent>>,
+    coordinator: &Option<Arc<dyn SessionCoordinator>>,
 ) -> Option<HostControlMessage> {
     match msg {
         ClientControlMessage::Hello { capabilities } => {
@@ -359,22 +414,52 @@ async fn handle_authenticated_message(
             }
             orchestrator.adapt_profile_to_client(&capabilities);
             let snap = orchestrator.snapshot();
+            let installed_packages = orchestrator
+                .list_installed_apps()
+                .ok()
+                .filter(|apps| !apps.is_empty())
+                .map(|apps| apps.into_iter().map(|a| a.package_name).collect())
+                .unwrap_or_else(|| config.installed_packages.clone());
             emit_event(events_tx, ControlEvent::ClientHello { capabilities }).await;
             Some(HostControlMessage::HostInfo {
                 host_name: config.host_name.clone(),
                 gpu_name: snap.gpu_encoder.clone(),
                 encoder_backend: snap.gpu_encoder,
                 vm_state: snap.vm_state,
-                installed_packages: config.installed_packages.clone(),
+                installed_packages,
             })
         }
 
         ClientControlMessage::StartSession { config: stream_cfg } => {
             let session_id = orchestrator.allocate_session_id();
+            let udp_key = crate::udp_media::generate_session_key();
+            let udp_key_hex = hex::encode(udp_key);
             let client_label = ctx
                 .device_name
                 .clone()
                 .unwrap_or_else(|| ctx.peer_addr.to_string());
+
+            let bound_udp_port = if let Some(coord) = coordinator {
+                match coord
+                    .on_start_session(StartSessionRequest {
+                        session_id,
+                        udp_key,
+                        config: stream_cfg.clone(),
+                        peer_addr: ctx.peer_addr,
+                    })
+                    .await
+                {
+                    Ok(port) => port,
+                    Err(reason) => {
+                        return Some(HostControlMessage::Error {
+                            message: format!("falha ao iniciar pipeline de mídia: {reason}"),
+                        });
+                    }
+                }
+            } else {
+                config.media_udp_port
+            };
+
             let snap = orchestrator.mark_session_streaming(
                 client_label,
                 stream_cfg.target_width,
@@ -387,17 +472,19 @@ async fn handle_authenticated_message(
                 events_tx,
                 ControlEvent::SessionStarted {
                     session_id,
-                    udp_port: config.media_udp_port,
+                    udp_port: bound_udp_port,
+                    udp_key,
                     config: stream_cfg,
                 },
             )
             .await;
             Some(HostControlMessage::SessionReady {
                 session_id,
-                udp_port: config.media_udp_port,
+                udp_port: bound_udp_port,
                 actual_width: snap.profile.width,
                 actual_height: snap.profile.height,
                 codec,
+                udp_key_hex,
             })
         }
 
@@ -405,6 +492,9 @@ async fn handle_authenticated_message(
             bitrate_kbps,
             target_fps,
         } => {
+            if let Some(coord) = coordinator {
+                coord.on_reconfigure_stream(bitrate_kbps, target_fps);
+            }
             let snap = orchestrator.snapshot();
             emit_event(
                 events_tx,
@@ -423,22 +513,33 @@ async fn handle_authenticated_message(
         }
 
         ClientControlMessage::RequestKeyframe => {
+            if let Some(coord) = coordinator {
+                coord.on_request_keyframe();
+            }
             emit_event(events_tx, ControlEvent::KeyframeRequested).await;
             None
         }
 
         ClientControlMessage::AndroidNavKey { keycode } => {
+            if let Some(coord) = coordinator {
+                coord.on_android_nav_key(keycode).await;
+            }
             emit_event(events_tx, ControlEvent::AndroidNavKey { keycode }).await;
             None
         }
 
         ClientControlMessage::StopSession { shutdown_vm } => {
             ctx.active_session_id = None;
-            let snap = orchestrator.mark_session_stopped(shutdown_vm);
-            let target_state = if shutdown_vm {
-                VmRuntimeState::Stopped
+            let target_state = if let Some(coord) = coordinator {
+                coord.on_stop_session(shutdown_vm).await;
+                orchestrator.snapshot().vm_state
             } else {
-                snap.vm_state
+                let snap = orchestrator.mark_session_stopped(shutdown_vm);
+                if shutdown_vm {
+                    VmRuntimeState::Stopped
+                } else {
+                    snap.vm_state
+                }
             };
             emit_event(events_tx, ControlEvent::SessionStopped { shutdown_vm }).await;
             Some(HostControlMessage::Telemetry {
@@ -737,26 +838,35 @@ mod tests {
         .unwrap();
         let session_ready: HostControlMessage =
             read_control_frame(&mut tls_client).await.unwrap().unwrap();
-        let (session_id, udp_port) = match session_ready {
+        let (session_id, udp_port, udp_key) = match session_ready {
             HostControlMessage::SessionReady {
                 session_id,
                 udp_port,
                 actual_width,
                 actual_height,
                 codec,
+                udp_key_hex,
             } => {
                 assert_eq!(actual_width, 2400);
                 assert_eq!(actual_height, 1080);
                 assert_eq!(codec, VideoCodecId::Hevc);
                 assert!(session_id > 0 && session_id <= 0x00FF_FFFF);
-                (session_id, udp_port)
+                assert_eq!(udp_key_hex.len(), 64);
+                let decoded_key: [u8; 32] = hex::decode(&udp_key_hex)
+                    .expect("valid hex key")
+                    .try_into()
+                    .expect("32-byte key");
+                (session_id, udp_port, decoded_key)
             }
             other => panic!("esperado SessionReady, recebido {other:?}"),
         };
         assert_eq!(orchestrator.snapshot().vm_state, VmRuntimeState::Streaming);
         assert!(matches!(
             events_rx.recv().await,
-            Some(ControlEvent::SessionStarted { .. })
+            Some(ControlEvent::SessionStarted {
+                udp_key: event_key,
+                ..
+            }) if event_key == udp_key
         ));
 
         // 7. ReconfigureStream, RequestKeyframe e AndroidNavKey
